@@ -215,7 +215,8 @@ class GaussianDiffusionModel:
         :return:
         """
         if estimate_noise == None:
-            estimate_noise = model(x_t, t)
+            estimate_noise_out = model(x_t, t)
+            estimate_noise, _ = self._ensure_tensor_and_feats(estimate_noise_out)
 
         # fixed model variance defined as \hat{\beta}_t - could add learned parameter
         model_var = np.append(self.posterior_variance[1], self.betas[1:])
@@ -331,7 +332,8 @@ class GaussianDiffusionModel:
 
         noise = self.noise_fn(x_0, t).float()
         x_t = self.sample_q(x_0, t, noise)
-        estimate_noise = model(x_t, t)
+        estimate_noise_out = model(x_t, t)
+        estimate_noise, _ = self._ensure_tensor_and_feats(estimate_noise_out)
         loss = {}
         if self.loss_type == "l1":
             loss["loss"] = mean_flat((estimate_noise - noise).abs())
@@ -717,11 +719,104 @@ class GaussianDiffusionModel:
             return per_sample_loss[normal_mask].mean()
         return x_normal_t.new_zeros(())
 
+    def _ensure_tensor_and_feats(self, model_out):
+        if isinstance(model_out, (tuple, list)):
+            if len(model_out) == 0:
+                raise RuntimeError("model output tuple/list is empty")
+            pred = model_out[0]
+            feats = model_out[1] if len(model_out) > 1 else None
+            if feats is None:
+                feats = []
+            return pred, list(feats)
+        return model_out, []
+
+    def _resize_to(self, feat, ref):
+        if feat.shape[-2:] == ref.shape[-2:]:
+            return feat
+        return F.interpolate(feat, size=ref.shape[-2:], mode="bilinear", align_corners=False)
+
+    def _align_feature_channels(self, student_feat, teacher_feat):
+        s_ch = student_feat.shape[1]
+        t_ch = teacher_feat.shape[1]
+        if s_ch == t_ch:
+            return student_feat, teacher_feat
+
+        target_ch = min(s_ch, t_ch)
+        return student_feat[:, :target_ch], teacher_feat[:, :target_ch]
+
+    def _calc_single_path_multiscale_feature_distill_loss(
+            self,
+            student_feats,
+            teacher_feats,
+            anomaly_label,
+            args,
+    ):
+        if not self._get_arg_bool(args, "single_path_feature_distill_enable", False):
+            return None
+
+        if not student_feats or not teacher_feats:
+            return None
+
+        num_levels = int(self._get_arg_float(args, "single_path_feature_distill_levels", 3))
+        num_levels = max(1, num_levels)
+
+        paired = list(zip(student_feats[-num_levels:], teacher_feats[-num_levels:]))
+        if len(paired) == 0:
+            return None
+
+        l1_ratio = self._get_arg_float(args, "single_path_feature_distill_l1_ratio", 0.0)
+        l1_ratio = float(max(0.0, min(1.0, l1_ratio)))
+
+        per_level = []
+        for s_feat, t_feat in paired:
+            if s_feat is None or t_feat is None:
+                continue
+
+            s_aligned = self._resize_to(s_feat, t_feat)
+            t_aligned = t_feat
+            s_aligned, t_aligned = self._align_feature_channels(s_aligned, t_aligned)
+
+            mse = mean_flat((s_aligned - t_aligned).square())
+            if l1_ratio > 0:
+                l1 = mean_flat((s_aligned - t_aligned).abs())
+                level_loss = (1.0 - l1_ratio) * mse + l1_ratio * l1
+            else:
+                level_loss = mse
+            per_level.append(level_loss)
+
+        if len(per_level) == 0:
+            return None
+
+        stacked = torch.stack(per_level, dim=0).mean(dim=0)
+
+        normal_mask = anomaly_label == 0
+        if normal_mask.ndim == 0:
+            normal_mask = normal_mask.unsqueeze(0)
+
+        if normal_mask.any():
+            return stacked[normal_mask].mean()
+        return stacked.new_zeros(())
+
    
     def norm_guided_one_step_denoising(self, model, x_0, anomaly_label,args):
         # two-scale t
         normal_t = torch.randint(0, args["less_t_range"], (x_0.shape[0],),device=x_0.device)
-        normal_loss, x_normal_t, estimate_noise_normal = self.calc_loss(model, x_0, normal_t)
+
+        noise_normal = self.noise_fn(x_0, normal_t).float()
+        x_normal_t = self.sample_q(x_0, normal_t, noise_normal)
+        estimate_noise_normal_out = model(x_normal_t, normal_t)
+        estimate_noise_normal, normal_student_feats = self._ensure_tensor_and_feats(estimate_noise_normal_out)
+
+        normal_loss = {}
+        if self.loss_type == "l1":
+            normal_loss["loss"] = mean_flat((estimate_noise_normal - noise_normal).abs())
+        elif self.loss_type == "l2":
+            normal_loss["loss"] = mean_flat((estimate_noise_normal - noise_normal).square())
+        elif self.loss_type == "hybrid":
+            normal_loss["vlb"] = self.calc_vlb_xt(model, x_0, x_normal_t, normal_t, estimate_noise_normal)["output"]
+            normal_loss["loss"] = normal_loss["vlb"] + mean_flat((estimate_noise_normal - noise_normal).square())
+        else:
+            normal_loss["loss"] = mean_flat((estimate_noise_normal - noise_normal).square())
 
         if self._get_arg_bool(args, "diffusion_single_path", False):
             loss_scale = self._get_arg_float(args, "single_path_loss_scale", 2.0)
@@ -766,18 +861,47 @@ class GaussianDiffusionModel:
 
             # Approximate the two-path training loss with scaled single-path noise loss.
             normal_noise_loss = (normal_loss["loss"] * loss_scale)[anomaly_label == 0].mean()
-            distill_loss = self._calc_single_path_residual_distill_loss(
-                model,
-                x_0,
-                x_normal_t,
-                normal_t,
-                estimate_noise_normal,
-                pred_x_t_proxy,
-                anomaly_label,
-                args,
-            )
+            distill_loss = x_normal_t.new_zeros(())
+            if self._get_arg_bool(args, "single_path_residual_distill", False):
+                distill_loss = self._calc_single_path_residual_distill_loss(
+                    model,
+                    x_0,
+                    x_normal_t,
+                    normal_t,
+                    estimate_noise_normal,
+                    pred_x_t_proxy,
+                    anomaly_label,
+                    args,
+                )
+
+            feature_distill_loss = x_normal_t.new_zeros(())
+            feature_distill_weight = self._get_arg_float(args, "single_path_feature_distill_weight", 0.0)
+            if (
+                    self._get_arg_bool(args, "single_path_feature_distill_enable", False)
+                    and feature_distill_weight > 0
+            ):
+                noisier_t = self._sample_single_path_distill_noisier_t(normal_t, args)
+                with torch.no_grad():
+                    teacher_noise = self.noise_fn(x_0, noisier_t).float()
+                    x_noisier_t = self.sample_q(x_0, noisier_t, teacher_noise)
+                    teacher_out = model(x_noisier_t, noisier_t)
+                    _teacher_est_noise, teacher_feats = self._ensure_tensor_and_feats(teacher_out)
+
+                maybe_feat_loss = self._calc_single_path_multiscale_feature_distill_loss(
+                    normal_student_feats,
+                    teacher_feats,
+                    anomaly_label,
+                    args,
+                )
+                if maybe_feat_loss is not None:
+                    feature_distill_loss = maybe_feat_loss
+
             distill_weight = self._get_arg_float(args, "single_path_distill_weight", 0.0)
-            loss = normal_noise_loss + distill_weight * distill_loss
+            loss = (
+                    normal_noise_loss
+                    + distill_weight * distill_loss
+                    + feature_distill_weight * feature_distill_loss
+            )
             if torch.isnan(loss):
                 loss.fill_(0.0)
 

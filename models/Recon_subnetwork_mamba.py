@@ -100,6 +100,120 @@ class SpatialMambaBlock(nn.Module):
         return residual + out
 
 
+class HybridAttentionMambaBlock(nn.Module):
+    """
+    Parallel Attention + Mamba context mixer with configurable gate expressiveness.
+    """
+
+    def __init__(
+        self,
+        in_channels: int,
+        n_heads: int,
+        n_head_channels: int,
+        d_state: int = 16,
+        d_conv: int = 4,
+        expand: int = 2,
+        dropout: float = 0.0,
+        bidirectional: bool = True,
+        gate_init: float = 0.5,
+        gate_learnable: bool = True,
+        gate_mode: str = "scalar",
+        gate_hidden_ratio: float = 0.5,
+    ):
+        super().__init__()
+        self.in_channels = in_channels
+        self.attn = AttentionBlock(
+            in_channels,
+            n_heads=n_heads,
+            n_head_channels=n_head_channels,
+        )
+        self.mamba = SpatialMambaBlock(
+            in_channels,
+            d_state=d_state,
+            d_conv=d_conv,
+            expand=expand,
+            dropout=dropout,
+            bidirectional=bidirectional,
+        )
+
+        gate_mode = str(gate_mode).strip().lower()
+        if gate_mode not in {"scalar", "channel", "spatial", "channel_spatial"}:
+            raise ValueError(f"unsupported hybrid gate_mode: {gate_mode}")
+        self.gate_mode = gate_mode
+
+        gate_init = float(max(1e-4, min(1.0 - 1e-4, gate_init)))
+        gate_logit = math.log(gate_init / (1.0 - gate_init))
+
+        if self.gate_mode == "scalar":
+            if gate_learnable:
+                self.gate_logit = nn.Parameter(torch.tensor(gate_logit, dtype=torch.float32))
+            else:
+                self.register_buffer("gate_logit", torch.tensor(gate_logit, dtype=torch.float32))
+            self.channel_gate = None
+            self.spatial_gate = None
+        else:
+            hidden = max(4, int(in_channels * float(gate_hidden_ratio)))
+            if self.gate_mode in {"channel", "channel_spatial"}:
+                self.channel_gate = nn.Sequential(
+                    nn.AdaptiveAvgPool2d(1),
+                    nn.Conv2d(in_channels * 2, hidden, kernel_size=1),
+                    nn.SiLU(),
+                    nn.Conv2d(hidden, in_channels, kernel_size=1),
+                )
+            else:
+                self.channel_gate = None
+
+            if self.gate_mode in {"spatial", "channel_spatial"}:
+                self.spatial_gate = nn.Sequential(
+                    nn.Conv2d(in_channels * 2, hidden, kernel_size=1),
+                    nn.SiLU(),
+                    nn.Conv2d(hidden, 1, kernel_size=3, padding=1),
+                )
+            else:
+                self.spatial_gate = None
+
+            # Start dynamic gates near gate_init (same prior as scalar gate).
+            bias_init = torch.full((in_channels,), gate_logit, dtype=torch.float32)
+            if self.channel_gate is not None:
+                nn.init.zeros_(self.channel_gate[-1].weight)
+                self.channel_gate[-1].bias.data.copy_(bias_init)
+            if self.spatial_gate is not None:
+                nn.init.zeros_(self.spatial_gate[-1].weight)
+                self.spatial_gate[-1].bias.data.fill_(gate_logit)
+
+            if not gate_learnable:
+                for p in self.parameters():
+                    p.requires_grad = False
+
+    def _build_gate(self, x, attn_delta, mamba_delta):
+        if self.gate_mode == "scalar":
+            return torch.sigmoid(self.gate_logit).to(dtype=x.dtype, device=x.device)
+
+        fused = torch.cat([attn_delta, mamba_delta], dim=1)
+        gate = None
+
+        if self.channel_gate is not None:
+            channel_gate = torch.sigmoid(self.channel_gate(fused)).to(dtype=x.dtype)
+            gate = channel_gate
+
+        if self.spatial_gate is not None:
+            spatial_gate = torch.sigmoid(self.spatial_gate(fused)).to(dtype=x.dtype)
+            gate = spatial_gate if gate is None else gate * spatial_gate
+
+        if gate is None:
+            raise RuntimeError("hybrid dynamic gate is not properly configured")
+        return gate
+
+    def forward(self, x, time=None):
+        attn_out = self.attn(x, time)
+        mamba_out = self.mamba(x, time)
+
+        attn_delta = attn_out - x
+        mamba_delta = mamba_out - x
+        gate = self._build_gate(x, attn_delta, mamba_delta)
+        return x + (1.0 - gate) * attn_delta + gate * mamba_delta
+
+
 class UNetModelMamba(nn.Module):
     """
     UNet reconstruction model with optional Mamba injection.
@@ -108,6 +222,7 @@ class UNetModelMamba(nn.Module):
         - "none": keep original attention-only UNet behavior.
         - "low": replace attention blocks at selected resolutions with Mamba.
         - "medium": low-risk replacement + additional deep-stage Mamba blocks.
+        - "hybrid": use parallel Attention+Mamba with learnable gated fusion.
 
     medium-specific knobs:
         - mamba_medium_extra_middle: whether to append an extra middle Mamba block.
@@ -137,6 +252,11 @@ class UNetModelMamba(nn.Module):
         mamba_medium_min_ds=8,
         mamba_medium_extra_middle=True,
         mamba_medium_broad_coverage=True,
+        mamba_hybrid_gate_init=0.5,
+        mamba_hybrid_gate_learnable=True,
+        mamba_hybrid_gate_mode="scalar",
+        mamba_hybrid_gate_hidden_ratio=0.5,
+        return_multiscale_features=False,
     ):
         super().__init__()
         self.dtype = torch.float32
@@ -153,7 +273,7 @@ class UNetModelMamba(nn.Module):
             else:
                 raise ValueError(f"unsupported image size: {img_size}")
 
-        if mamba_mode not in {"none", "low", "medium"}:
+        if mamba_mode not in {"none", "low", "medium", "hybrid"}:
             raise ValueError(f"unsupported mamba_mode: {mamba_mode}")
         if mamba_mode != "none" and not MAMBA_AVAILABLE:
             raise ImportError(
@@ -184,6 +304,11 @@ class UNetModelMamba(nn.Module):
         self.mamba_medium_min_ds = mamba_medium_min_ds
         self.mamba_medium_extra_middle = bool(mamba_medium_extra_middle)
         self.mamba_medium_broad_coverage = bool(mamba_medium_broad_coverage)
+        self.mamba_hybrid_gate_init = float(mamba_hybrid_gate_init)
+        self.mamba_hybrid_gate_learnable = bool(mamba_hybrid_gate_learnable)
+        self.mamba_hybrid_gate_mode = str(mamba_hybrid_gate_mode).strip().lower()
+        self.mamba_hybrid_gate_hidden_ratio = float(mamba_hybrid_gate_hidden_ratio)
+        self.return_multiscale_features = bool(return_multiscale_features)
 
         time_embed_dim = base_channels * 4
         self.time_embedding = nn.Sequential(
@@ -308,6 +433,7 @@ class UNetModelMamba(nn.Module):
     def _build_context_block(self, ch, ds, force_attention_fallback=False):
         use_attention = ds in self.attention_ds
         use_mamba = False
+        use_hybrid = False
 
         if self.mamba_mode == "low":
             use_mamba = ds in self.mamba_ds
@@ -316,6 +442,24 @@ class UNetModelMamba(nn.Module):
                 use_mamba = (ds in self.mamba_ds) or (ds >= self.mamba_medium_min_ds)
             else:
                 use_mamba = ds in self.mamba_ds
+        elif self.mamba_mode == "hybrid":
+            use_hybrid = ds in self.mamba_ds and (use_attention or force_attention_fallback)
+
+        if use_hybrid:
+            return HybridAttentionMambaBlock(
+                ch,
+                n_heads=self.num_heads,
+                n_head_channels=self.num_head_channels,
+                d_state=self.mamba_d_state,
+                d_conv=self.mamba_d_conv,
+                expand=self.mamba_expand,
+                dropout=self.mamba_dropout,
+                bidirectional=self.mamba_bidirectional,
+                gate_init=self.mamba_hybrid_gate_init,
+                gate_learnable=self.mamba_hybrid_gate_learnable,
+                gate_mode=self.mamba_hybrid_gate_mode,
+                gate_hidden_ratio=self.mamba_hybrid_gate_hidden_ratio,
+            )
 
         if use_mamba:
             return SpatialMambaBlock(
@@ -341,6 +485,7 @@ class UNetModelMamba(nn.Module):
 
         skips = []
         h = x.type(self.dtype)
+        decoder_feats = []
         for module in self.down:
             h = module(h, time_embed)
             skips.append(h)
@@ -350,9 +495,12 @@ class UNetModelMamba(nn.Module):
         for module in self.up:
             h = torch.cat([h, skips.pop()], dim=1)
             h = module(h, time_embed)
+            decoder_feats.append(h)
 
         h = h.type(x.dtype)
         h = self.out(h)
+        if self.return_multiscale_features:
+            return h, decoder_feats
         return h
 
 

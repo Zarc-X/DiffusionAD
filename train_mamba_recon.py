@@ -439,6 +439,14 @@ def train_one_class(training_loader, testing_loader, args, sub_class, class_type
         mamba_medium_min_ds=args["mamba_medium_min_ds"],
         mamba_medium_extra_middle=get_arg_bool(args, "mamba_medium_extra_middle", True),
         mamba_medium_broad_coverage=get_arg_bool(args, "mamba_medium_broad_coverage", True),
+        mamba_hybrid_gate_init=get_arg_float(args, "mamba_hybrid_gate_init", 0.5),
+        mamba_hybrid_gate_learnable=get_arg_bool(args, "mamba_hybrid_gate_learnable", True),
+        mamba_hybrid_gate_mode=str(args.get("mamba_hybrid_gate_mode", "scalar")).strip().lower(),
+        mamba_hybrid_gate_hidden_ratio=get_arg_float(args, "mamba_hybrid_gate_hidden_ratio", 0.5),
+        return_multiscale_features=(
+            get_arg_bool(args, "single_path_feature_distill_enable", False)
+            and get_arg_bool(args, "diffusion_single_path", False)
+        ),
     ).to(device)
 
     betas = get_beta_schedule(args["T"], args["beta_schedule"])
