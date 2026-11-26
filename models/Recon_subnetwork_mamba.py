@@ -6,6 +6,7 @@ from torch import nn
 
 from models.Recon_subnetwork import (
     AttentionBlock,
+    DualStructureHead,
     GroupNorm32,
     PositionalEmbedding,
     ResBlock,
@@ -257,6 +258,9 @@ class UNetModelMamba(nn.Module):
         mamba_hybrid_gate_mode="scalar",
         mamba_hybrid_gate_hidden_ratio=0.5,
         return_multiscale_features=False,
+        dual_head_enable=False,
+        dual_head_hidden_channels=96,
+        dual_head_backbone_grad_scale=0.2,
     ):
         super().__init__()
         self.dtype = torch.float32
@@ -393,6 +397,10 @@ class UNetModelMamba(nn.Module):
         self.middle = TimestepEmbedSequential(*middle_layers)
 
         self.up = nn.ModuleList([])
+        min_attn_ds = min(self.attention_ds) if len(self.attention_ds) > 0 else 8
+        self.dual_head_deep_up_idx = -1
+        self.dual_head_deep_channels = int(ch)
+
         for i, mult in reversed(list(enumerate(channel_mults))):
             for j in range(num_res_blocks + 1):
                 inp_chs = channels.pop()
@@ -410,6 +418,7 @@ class UNetModelMamba(nn.Module):
                 if context is not None:
                     layers.append(context)
 
+                pre_up_ds = ds
                 if i and j == num_res_blocks:
                     out_channels = ch
                     layers.append(
@@ -423,12 +432,32 @@ class UNetModelMamba(nn.Module):
                     )
                     ds //= 2
                 self.up.append(TimestepEmbedSequential(*layers))
+                if pre_up_ds >= min_attn_ds:
+                    self.dual_head_deep_up_idx = len(self.up) - 1
+                    self.dual_head_deep_channels = int(ch)
+
+        if self.dual_head_deep_up_idx < 0 and len(self.up) > 0:
+            self.dual_head_deep_up_idx = max(0, len(self.up) // 2 - 1)
+            self.dual_head_deep_channels = int(base_channels * channel_mults[len(channel_mults) // 2])
 
         self.out = nn.Sequential(
             GroupNorm32(32, ch),
             nn.SiLU(),
             zero_module(nn.Conv2d(base_channels * channel_mults[0], self.out_channels, 3, padding=1)),
         )
+
+        self.dual_head_enable = bool(dual_head_enable)
+        self._last_aux_out = None
+        if self.dual_head_enable:
+            self.aux_struct_head = DualStructureHead(
+                final_ch=int(base_channels * channel_mults[0]),
+                deep_ch=int(self.dual_head_deep_channels),
+                out_channels=self.out_channels,
+                hidden_ch=int(dual_head_hidden_channels),
+                backbone_grad_scale=float(dual_head_backbone_grad_scale),
+            )
+        else:
+            self.aux_struct_head = None
 
     def _build_context_block(self, ch, ds, force_attention_fallback=False):
         use_attention = ds in self.attention_ds
@@ -492,12 +521,20 @@ class UNetModelMamba(nn.Module):
 
         h = self.middle(h, time_embed)
 
-        for module in self.up:
+        h_deep = None
+        for up_idx, module in enumerate(self.up):
             h = torch.cat([h, skips.pop()], dim=1)
             h = module(h, time_embed)
             decoder_feats.append(h)
+            if up_idx == self.dual_head_deep_up_idx:
+                h_deep = h
 
         h = h.type(x.dtype)
+        if self.aux_struct_head is not None:
+            h_deep_cast = h_deep.type(x.dtype) if h_deep is not None else h
+            self._last_aux_out = self.aux_struct_head(h, h_deep_cast)
+        else:
+            self._last_aux_out = None
         h = self.out(h)
         if self.return_multiscale_features:
             return h, decoder_feats

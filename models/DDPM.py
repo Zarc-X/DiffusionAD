@@ -498,6 +498,42 @@ class GaussianDiffusionModel:
         )
         return residual * irf_weight
 
+    @staticmethod
+    def _get_model_aux_out(model):
+        raw_model = model.module if hasattr(model, "module") else model
+        return getattr(raw_model, "_last_aux_out", None)
+
+    @staticmethod
+    def _get_model_aux_spatial_gate(model):
+        raw_model = model.module if hasattr(model, "module") else model
+        aux_head = getattr(raw_model, "aux_struct_head", None)
+        if aux_head is None:
+            return None
+        return getattr(aux_head, "_last_spatial_gate", None)
+
+    @classmethod
+    def _is_dual_head_mode(cls, args):
+        mode = str(cls._get_arg_value(args, "single_path_proxy_mode", "self")).strip().lower()
+        return mode in {"dual_head", "dual-head", "dualhead"} or cls._get_arg_bool(
+            args, "single_path_dual_head_enable", False
+        )
+
+    def _scale_single_path_residual(self, residual, normal_t, args):
+        if not self._is_dual_head_mode(args):
+            return residual
+        if not self._get_arg_bool(args, "single_path_dual_head_normalize_t", False):
+            return residual
+
+        min_denom = self._get_arg_float(args, "single_path_dual_head_min_one_minus_alpha_bar", 0.05)
+        one_minus_alpha_bar = 1.0 - extract(
+            self.alphas_cumprod,
+            normal_t,
+            residual.shape,
+            residual.device,
+        )
+        denom = torch.clamp(one_minus_alpha_bar, min=min_denom)
+        return residual / denom
+
     def _build_single_path_proxy_variant(
             self,
             model,
@@ -508,6 +544,7 @@ class GaussianDiffusionModel:
             delta_t=200,
             proxy_mix=1.0,
             detach_high=False,
+            detach_aux_for_seg=True,
     ):
         """
         Build a proxy for the missing noisier branch in single-path mode.
@@ -515,6 +552,7 @@ class GaussianDiffusionModel:
         Modes:
         - self (legacy): reproject from normal branch only.
         - pseudo_noisier: create a pseudo high-t state and project it back.
+        - dual_head: single-pass auxiliary structure head predicts anomaly-repaired x_0.
         """
         pred_x_0_normal = self.predict_x_0_from_eps(
             x_normal_t, normal_t, estimate_noise_normal
@@ -527,7 +565,27 @@ class GaussianDiffusionModel:
         proxy_state_t = pred_x_t_self
         pred_x_0_proxy = pred_x_0_normal
 
-        if mode in {"pseudo_noisier", "pseudo-high", "pseudo_high", "v2"}:
+        if mode in {"dual_head", "dual-head", "dualhead"}:
+            aux_delta_x0 = self._get_model_aux_out(model)
+            if aux_delta_x0 is None:
+                raise RuntimeError(
+                    "single_path_proxy_mode='dual_head' requires UNet model with dual_head_enable=True."
+                )
+            proxy_mix = float(max(0.0, min(1.0, proxy_mix)))
+            base_x0 = pred_x_0_normal.detach() if detach_high else pred_x_0_normal
+            # Raw prediction keeps gradients to train aux_struct_head in _calc_single_path_dual_head_loss
+            pred_x_0_struct_raw = pred_x_0_normal.detach() + aux_delta_x0
+
+            # Detach aux_delta_x0 on the path going into seg_model so focal_loss cannot hijack aux_struct_head
+            aux_delta_for_guidance = aux_delta_x0.detach() if detach_aux_for_seg else aux_delta_x0
+            pred_x_0_struct = (base_x0 + aux_delta_for_guidance).clamp(-1, 1)
+            pred_x_t_struct = self.sample_q(pred_x_0_struct, normal_t, estimate_noise_normal)
+
+            pred_x_t_proxy = (1.0 - proxy_mix) * pred_x_t_self + proxy_mix * pred_x_t_struct
+            proxy_state_t = pred_x_0_struct_raw
+            pred_x_0_proxy = pred_x_0_struct
+
+        elif mode in {"pseudo_noisier", "pseudo-high", "pseudo_high", "v2"}:
             delta_t = max(1, int(delta_t))
             proxy_mix = float(max(0.0, min(1.0, proxy_mix)))
 
@@ -550,9 +608,17 @@ class GaussianDiffusionModel:
 
     def _build_single_path_proxy(self, model, x_normal_t, normal_t, estimate_noise_normal, args):
         mode = str(self._get_arg_value(args, "single_path_proxy_mode", "self")).strip().lower()
+        if self._get_arg_bool(args, "single_path_dual_head_enable", False) and mode == "self":
+            mode = "dual_head"
         delta_t = self._get_arg_float(args, "single_path_delta_t", 200)
         proxy_mix = self._get_arg_float(args, "single_path_proxy_mix", 1.0)
-        detach_high = self._get_arg_bool(args, "single_path_proxy_detach_high", False)
+        detach_aux_for_seg = self._get_arg_bool(args, "single_path_dual_head_detach_for_seg", True)
+        if mode in {"dual_head", "dual-head", "dualhead"}:
+            default_dh_mix = 1.0 if proxy_mix <= 0.0 else proxy_mix
+            proxy_mix = self._get_arg_float(args, "single_path_dual_head_mix", default_dh_mix)
+            detach_high = self._get_arg_bool(args, "single_path_dual_head_detach_normal", False)
+        else:
+            detach_high = self._get_arg_bool(args, "single_path_proxy_detach_high", False)
         return self._build_single_path_proxy_variant(
             model,
             x_normal_t,
@@ -562,6 +628,7 @@ class GaussianDiffusionModel:
             delta_t=delta_t,
             proxy_mix=proxy_mix,
             detach_high=detach_high,
+            detach_aux_for_seg=detach_aux_for_seg,
         )
 
     def _apply_consistency_guidance_weight(
@@ -797,8 +864,103 @@ class GaussianDiffusionModel:
             return stacked[normal_mask].mean()
         return stacked.new_zeros(())
 
-   
-    def norm_guided_one_step_denoising(self, model, x_0, anomaly_label,args):
+    @staticmethod
+    def _masked_mean(tensor, mask, eps=1e-6):
+        if mask is None:
+            return tensor.mean()
+        if mask.ndim == 3:
+            mask = mask.unsqueeze(1)
+        if mask.shape[-2:] != tensor.shape[-2:]:
+            mask = F.interpolate(mask.float(), size=tensor.shape[-2:], mode="nearest")
+        mask_exp = mask.to(dtype=tensor.dtype, device=tensor.device).expand_as(tensor)
+        denom = mask_exp.sum()
+        if denom <= eps:
+            return tensor.new_zeros(())
+        return (tensor * mask_exp).sum() / (denom + eps)
+
+    def _calc_single_path_dual_head_loss(
+            self,
+            model,
+            pred_x_0_normal,
+            pred_x_0_struct_raw,
+            clean_x_0,
+            anomaly_mask,
+            args,
+    ):
+        if not self._is_dual_head_mode(args):
+            return pred_x_0_normal.new_zeros(())
+
+        dh_weight = self._get_arg_float(args, "single_path_dual_head_loss_weight", 1.0)
+        if dh_weight <= 0.0 or clean_x_0 is None:
+            return pred_x_0_normal.new_zeros(())
+
+        target_clean = clean_x_0.to(dtype=pred_x_0_struct_raw.dtype, device=pred_x_0_struct_raw.device)
+        base_normal_detached = pred_x_0_normal.detach()
+        aux_delta = pred_x_0_struct_raw - base_normal_detached
+
+        if anomaly_mask is not None:
+            fg_mask = anomaly_mask.to(dtype=target_clean.dtype, device=target_clean.device)
+            if fg_mask.ndim == 3:
+                fg_mask = fg_mask.unsqueeze(1)
+            fg_mask = fg_mask.clamp(0.0, 1.0)
+            bg_mask = (1.0 - fg_mask).clamp(0.0, 1.0)
+        else:
+            fg_mask = None
+            bg_mask = None
+
+        err_struct = 0.5 * F.smooth_l1_loss(
+            pred_x_0_struct_raw, target_clean, reduction="none", beta=0.05
+        ) + 0.5 * (pred_x_0_struct_raw - target_clean).square()
+
+        struct_clamped = pred_x_0_struct_raw.clamp(-1, 1)
+        grad_x_err = (
+            (struct_clamped[:, :, :, 1:] - struct_clamped[:, :, :, :-1])
+            - (target_clean[:, :, :, 1:] - target_clean[:, :, :, :-1])
+        ).abs()
+        grad_y_err = (
+            (struct_clamped[:, :, 1:, :] - struct_clamped[:, :, :-1, :])
+            - (target_clean[:, :, 1:, :] - target_clean[:, :, :-1, :])
+        ).abs()
+
+        fg_weight = self._get_arg_float(args, "single_path_dual_head_anom_weight", 2.0)
+        grad_weight = self._get_arg_float(args, "single_path_dual_head_grad_weight", 0.5)
+        bg_preserve_weight = self._get_arg_float(args, "single_path_dual_head_bg_preserve_weight", 1.0)
+        gate_sup_weight = self._get_arg_float(args, "single_path_dual_head_gate_weight", 0.25)
+
+        delta_penalty = aux_delta.abs() + 0.5 * aux_delta.square()
+        spatial_gate = self._get_model_aux_spatial_gate(model)
+
+        if fg_mask is not None and bg_mask is not None:
+            loss_fg_repair = fg_weight * self._masked_mean(err_struct, fg_mask)
+            fg_x = torch.maximum(fg_mask[:, :, :, 1:], fg_mask[:, :, :, :-1])
+            fg_y = torch.maximum(fg_mask[:, :, 1:, :], fg_mask[:, :, :-1, :])
+            loss_grad = 0.5 * (
+                self._masked_mean(grad_x_err, fg_x) + self._masked_mean(grad_y_err, fg_y)
+            )
+            loss_bg_preserve = self._masked_mean(delta_penalty, bg_mask)
+
+            loss_gate = pred_x_0_normal.new_zeros(())
+            if spatial_gate is not None and gate_sup_weight > 0.0:
+                gate_target = fg_mask
+                if gate_target.shape[-2:] != spatial_gate.shape[-2:]:
+                    gate_target = F.interpolate(gate_target, size=spatial_gate.shape[-2:], mode="nearest")
+                loss_gate_bg = self._masked_mean(spatial_gate.square(), (1.0 - gate_target).clamp(0.0, 1.0))
+                loss_gate_fg = self._masked_mean((1.0 - spatial_gate).square(), gate_target)
+                loss_gate = loss_gate_bg + 0.5 * loss_gate_fg
+        else:
+            loss_fg_repair = err_struct.mean()
+            loss_grad = 0.5 * (grad_x_err.mean() + grad_y_err.mean())
+            loss_bg_preserve = delta_penalty.mean()
+            loss_gate = pred_x_0_normal.new_zeros(())
+
+        return (
+            loss_fg_repair
+            + grad_weight * loss_grad
+            + bg_preserve_weight * loss_bg_preserve
+            + gate_sup_weight * loss_gate
+        )
+
+    def norm_guided_one_step_denoising(self, model, x_0, anomaly_label, args, clean_x_0=None, anomaly_mask=None):
         # two-scale t
         normal_t = torch.randint(0, args["less_t_range"], (x_0.shape[0],),device=x_0.device)
 
@@ -828,6 +990,7 @@ class GaussianDiffusionModel:
 
             residual_scale = self._get_arg_float(args, "single_path_residual_scale", 1.0)
             residual = (pred_x_t_proxy - x_normal_t) * residual_scale
+            residual = self._scale_single_path_residual(residual, normal_t, args)
             residual = self._apply_consistency_guidance_weight(
                 model,
                 residual,
@@ -857,10 +1020,26 @@ class GaussianDiffusionModel:
                 x_0.device,
             ) * guidance_scale * residual
 
-            pred_x_0_norm_guided = self.predict_x_0_from_eps(x_normal_t, normal_t, estimate_noise_hat).clamp(-1, 1)
+            pred_x_0_norm_guided_raw = self.predict_x_0_from_eps(x_normal_t, normal_t, estimate_noise_hat)
+            pred_x_0_norm_guided = pred_x_0_norm_guided_raw.clamp(-1, 1)
 
             # Approximate the two-path training loss with scaled single-path noise loss.
             normal_noise_loss = (normal_loss["loss"] * loss_scale)[anomaly_label == 0].mean()
+            if torch.isnan(normal_noise_loss):
+                normal_noise_loss = x_normal_t.new_zeros(())
+
+            dual_head_loss = x_normal_t.new_zeros(())
+            dual_head_loss_weight = self._get_arg_float(args, "single_path_dual_head_loss_weight", 1.0)
+            if self._is_dual_head_mode(args) and dual_head_loss_weight > 0.0:
+                dual_head_loss = self._calc_single_path_dual_head_loss(
+                    model=model,
+                    pred_x_0_normal=pred_x_0_normal,
+                    pred_x_0_struct_raw=proxy_state_t,
+                    clean_x_0=clean_x_0,
+                    anomaly_mask=anomaly_mask,
+                    args=args,
+                )
+
             distill_loss = x_normal_t.new_zeros(())
             if self._get_arg_bool(args, "single_path_residual_distill", False):
                 distill_loss = self._calc_single_path_residual_distill_loss(
@@ -899,6 +1078,7 @@ class GaussianDiffusionModel:
             distill_weight = self._get_arg_float(args, "single_path_distill_weight", 0.0)
             loss = (
                     normal_noise_loss
+                    + dual_head_loss_weight * dual_head_loss
                     + distill_weight * distill_loss
                     + feature_distill_weight * feature_distill_loss
             )
@@ -948,6 +1128,7 @@ class GaussianDiffusionModel:
 
             residual_scale = self._get_arg_float(args, "single_path_residual_scale", 1.0)
             residual = (pred_x_t_proxy - x_normal_t) * residual_scale
+            residual = self._scale_single_path_residual(residual, normal_t, args)
             residual = self._apply_consistency_guidance_weight(
                 model,
                 residual,

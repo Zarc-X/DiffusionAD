@@ -231,7 +231,10 @@ class UNetModel(nn.Module):
             dropout=0,
             attention_resolutions="32,16,8",
             biggan_updown=True,
-            in_channels=1
+            in_channels=1,
+            dual_head_enable=False,
+            dual_head_hidden_channels=96,
+            dual_head_backbone_grad_scale=0.2,
             ):
         self.dtype = torch.float32
         super().__init__()
@@ -342,6 +345,9 @@ class UNetModel(nn.Module):
                         )
                 )
         self.up = nn.ModuleList([])
+        min_attn_ds = min(attention_ds) if len(attention_ds) > 0 else 8
+        self.dual_head_deep_up_idx = -1
+        self.dual_head_deep_channels = int(ch)
 
         for i, mult in reversed(list(enumerate(channel_mults))):
             for j in range(num_res_blocks + 1):
@@ -364,6 +370,7 @@ class UNetModel(nn.Module):
                                     ),
                             )
 
+                pre_up_ds = ds
                 if i and j == num_res_blocks:
                     out_channels = ch
                     layers.append(
@@ -380,12 +387,32 @@ class UNetModel(nn.Module):
                             )
                     ds //= 2
                 self.up.append(TimestepEmbedSequential(*layers))
+                if pre_up_ds >= min_attn_ds:
+                    self.dual_head_deep_up_idx = len(self.up) - 1
+                    self.dual_head_deep_channels = int(ch)
+
+        if self.dual_head_deep_up_idx < 0 and len(self.up) > 0:
+            self.dual_head_deep_up_idx = max(0, len(self.up) // 2 - 1)
+            self.dual_head_deep_channels = int(base_channels * channel_mults[len(channel_mults) // 2])
 
         self.out = nn.Sequential(
                 GroupNorm32(32, ch),
                 nn.SiLU(),
                 zero_module(nn.Conv2d(base_channels * channel_mults[0], self.out_channels, 3, padding=1))
                 )
+
+        self.dual_head_enable = bool(dual_head_enable)
+        self._last_aux_out = None
+        if self.dual_head_enable:
+            self.aux_struct_head = DualStructureHead(
+                final_ch=int(base_channels * channel_mults[0]),
+                deep_ch=int(self.dual_head_deep_channels),
+                out_channels=self.out_channels,
+                hidden_ch=int(dual_head_hidden_channels),
+                backbone_grad_scale=float(dual_head_backbone_grad_scale),
+            )
+        else:
+            self.aux_struct_head = None
 
     def forward(self, x, time):
 
@@ -398,10 +425,18 @@ class UNetModel(nn.Module):
             h = module(h, time_embed)
             skips.append(h)
         h = self.middle(h, time_embed)
+        h_deep = None
         for i, module in enumerate(self.up):
             h = torch.cat([h, skips.pop()], dim=1)
             h = module(h, time_embed)
+            if i == self.dual_head_deep_up_idx:
+                h_deep = h
         h = h.type(x.dtype)
+        if self.aux_struct_head is not None:
+            h_deep_cast = h_deep.type(x.dtype) if h_deep is not None else h
+            self._last_aux_out = self.aux_struct_head(h, h_deep_cast)
+        else:
+            self._last_aux_out = None
         h = self.out(h)
         return h
 
@@ -418,6 +453,92 @@ def zero_module(module):
     for p in module.parameters():
         p.detach().zero_()
     return module
+
+
+class DualStructureHead(nn.Module):
+    """
+    Lightweight second head for single-pass norm-guided denoising (Plan A).
+    Fuses post-attention deep semantic decoder features (uncontaminated by shallow skips)
+    with full-resolution decoder features to predict the anomaly-free structure residual in x_0 space.
+    """
+
+    def __init__(
+        self,
+        final_ch: int,
+        deep_ch: int,
+        out_channels: int,
+        hidden_ch: int = 96,
+        backbone_grad_scale: float = 0.0,
+        use_spatial_gate: bool = False,
+    ):
+        super().__init__()
+        self.backbone_grad_scale = float(max(0.0, min(1.0, backbone_grad_scale)))
+        self.use_spatial_gate = bool(use_spatial_gate)
+        hidden_ch = max(32, int(hidden_ch))
+        gn_groups = 16 if hidden_ch % 16 == 0 else (8 if hidden_ch % 8 == 0 else 1)
+
+        self.final_norm = GroupNorm32(32, final_ch)
+        self.deep_norm = GroupNorm32(32, deep_ch)
+        self.final_proj = nn.Sequential(
+            nn.SiLU(),
+            nn.Conv2d(final_ch, hidden_ch, kernel_size=1),
+        )
+        self.deep_proj = nn.Sequential(
+            nn.SiLU(),
+            nn.Conv2d(deep_ch, hidden_ch, kernel_size=1),
+        )
+        self.fusion_gate = nn.Sequential(
+            nn.Conv2d(hidden_ch * 2, hidden_ch, kernel_size=3, padding=1),
+            nn.GroupNorm(gn_groups, hidden_ch),
+            nn.SiLU(),
+            nn.Conv2d(hidden_ch, hidden_ch, kernel_size=1),
+            nn.Sigmoid(),
+        )
+        if self.use_spatial_gate:
+            self.spatial_mask_gate = nn.Sequential(
+                nn.Conv2d(hidden_ch * 2, hidden_ch // 2, kernel_size=3, padding=1),
+                nn.GroupNorm(max(1, gn_groups // 2), hidden_ch // 2),
+                nn.SiLU(),
+                nn.Conv2d(hidden_ch // 2, 1, kernel_size=1),
+                nn.Sigmoid(),
+            )
+        else:
+            self.spatial_mask_gate = None
+        self.refine = nn.Sequential(
+            nn.Conv2d(hidden_ch, hidden_ch, kernel_size=3, padding=1),
+            nn.GroupNorm(gn_groups, hidden_ch),
+            nn.SiLU(),
+            zero_module(nn.Conv2d(hidden_ch, out_channels, kernel_size=3, padding=1)),
+        )
+        self._last_spatial_gate = None
+
+    @staticmethod
+    def _scale_grad(x: torch.Tensor, scale: float) -> torch.Tensor:
+        if not x.requires_grad or scale >= 1.0:
+            return x
+        if scale <= 0.0:
+            return x.detach()
+        return x * scale + x.detach() * (1.0 - scale)
+
+    def forward(self, h_final: torch.Tensor, h_deep: torch.Tensor) -> torch.Tensor:
+        h_final_in = h_final.detach()
+        h_deep_in = self._scale_grad(h_deep, self.backbone_grad_scale)
+
+        f_final = self.final_proj(self.final_norm(h_final_in))
+        f_deep = self.deep_proj(self.deep_norm(h_deep_in))
+        if f_deep.shape[-2:] != f_final.shape[-2:]:
+            f_deep = F.interpolate(f_deep, size=f_final.shape[-2:], mode="bilinear", align_corners=False)
+
+        concat_feat = torch.cat([f_final, f_deep], dim=1)
+        gate = self.fusion_gate(concat_feat)
+        fused = gate * f_deep + (1.0 - gate) * f_final
+        out = self.refine(fused)
+        if self.spatial_mask_gate is not None:
+            spatial_gate = self.spatial_mask_gate(concat_feat)
+            self._last_spatial_gate = spatial_gate
+            return out * spatial_gate
+        self._last_spatial_gate = None
+        return out
 
 
 def update_ema_params(target, source, decay_rate=0.9999):

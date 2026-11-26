@@ -291,8 +291,31 @@ def detect_unet_impl(unet_impl, args):
     return "baseline"
 
 
+def get_seg_in_channels(args):
+    in_ch = get_arg_int(args, "channels", 3)
+    mode = str(args.get("seg_input_mode", "concat")).strip().lower()
+    if mode in {"concat_abs_diff", "concat_diff", "9ch"}:
+        return in_ch * 3
+    return in_ch * 2
+
+
+def build_seg_input(image, pred_x0, args):
+    mode = str(args.get("seg_input_mode", "concat")).strip().lower()
+    if mode in {"concat_abs_diff", "concat_diff", "9ch"}:
+        diff = (image - pred_x0).abs()
+        return torch.cat((image, pred_x0, diff), dim=1)
+    return torch.cat((image, pred_x0), dim=1)
+
+
 def build_unet_model(args, device, unet_impl):
     in_channels = args["channels"]
+    proxy_mode = str(args.get("single_path_proxy_mode", "self")).strip().lower()
+    dual_head_enable = get_arg_bool(args, "single_path_dual_head_enable", False) or (
+        get_arg_bool(args, "diffusion_single_path", False)
+        and proxy_mode in {"dual_head", "dual-head", "dualhead"}
+    )
+    dual_head_hidden = get_arg_int(args, "single_path_dual_head_hidden_channels", 96)
+    dual_head_grad_scale = get_arg_float(args, "single_path_dual_head_backbone_grad_scale", 0.0)
 
     if unet_impl == "baseline":
         return UNetModel(
@@ -303,6 +326,9 @@ def build_unet_model(args, device, unet_impl):
             n_heads=args["num_heads"],
             n_head_channels=args["num_head_channels"],
             in_channels=in_channels,
+            dual_head_enable=dual_head_enable,
+            dual_head_hidden_channels=dual_head_hidden,
+            dual_head_backbone_grad_scale=dual_head_grad_scale,
         ).to(device)
 
     if unet_impl == "mamba":
@@ -332,6 +358,9 @@ def build_unet_model(args, device, unet_impl):
             mamba_hybrid_gate_mode=str(args.get("mamba_hybrid_gate_mode", "scalar")).strip().lower(),
             mamba_hybrid_gate_hidden_ratio=get_arg_float(args, "mamba_hybrid_gate_hidden_ratio", 0.5),
             return_multiscale_features=False,
+            dual_head_enable=dual_head_enable,
+            dual_head_hidden_channels=dual_head_hidden,
+            dual_head_backbone_grad_scale=dual_head_grad_scale,
         ).to(device)
 
     if unet_impl == "mamba_compromise":
@@ -441,7 +470,7 @@ def evaluate_one_class(
             unet_model, image, normal_t_tensor, noiser_t_tensor, args
         )
 
-        pred_mask = seg_model(torch.cat((image, pred_x_0_condition), dim=1))
+        pred_mask = seg_model(build_seg_input(image, pred_x_0_condition, args))
         out_mask = pred_mask
 
         gt_matrix_pixel.extend(gt_mask[0].detach().cpu().numpy().astype(int))
@@ -639,7 +668,7 @@ def main():
 
         unet_model = build_unet_model(args, device, unet_impl)
         seg_model = SegmentationSubNetwork(
-            in_channels=6,
+            in_channels=get_seg_in_channels(args),
             out_channels=1,
             base_channels=get_arg_int(args, "seg_base_channels", 64),
             arch_mode=str(args.get("seg_arch_mode", "legacy")).strip().lower(),

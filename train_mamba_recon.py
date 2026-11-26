@@ -309,6 +309,22 @@ def configure_runtime_environment(args):
     print(f"[runtime] tmpdir={tmp_root}, torch_sharing_strategy={sharing_strategy}")
 
 
+def get_seg_in_channels(args):
+    in_ch = get_arg_int(args, "channels", 3)
+    mode = str(args.get("seg_input_mode", "concat")).strip().lower()
+    if mode in {"concat_abs_diff", "concat_diff", "9ch"}:
+        return in_ch * 3
+    return in_ch * 2
+
+
+def build_seg_input(image, pred_x0, args):
+    mode = str(args.get("seg_input_mode", "concat")).strip().lower()
+    if mode in {"concat_abs_diff", "concat_diff", "9ch"}:
+        diff = (image - pred_x0).abs()
+        return torch.cat((image, pred_x0, diff), dim=1)
+    return torch.cat((image, pred_x0), dim=1)
+
+
 def evaluate(testing_dataset_loader, args, unet_model, seg_model, sub_class, device):
     unet_model.eval()
     seg_model.eval()
@@ -356,7 +372,7 @@ def evaluate(testing_dataset_loader, args, unet_model, seg_model, sub_class, dev
                 _pred_x_t_noisier,
             ) = ddpm_sample.norm_guided_one_step_denoising_eval(unet_model, image, normal_t_tensor, noiser_t_tensor, args)
 
-            pred_mask = seg_model(torch.cat((image, pred_x_0_condition), dim=1))
+            pred_mask = seg_model(build_seg_input(image, pred_x_0_condition, args))
             out_mask = pred_mask
 
             if device.type == "cuda":
@@ -402,24 +418,67 @@ def evaluate(testing_dataset_loader, args, unet_model, seg_model, sub_class, dev
     return metrics
 
 
-def save_models(unet_model, seg_model, args, final, epoch, sub_class):
+def save_models(
+    unet_model,
+    seg_model,
+    args,
+    final,
+    epoch,
+    sub_class,
+    optimizer_ddpm=None,
+    optimizer_seg=None,
+    scheduler_seg=None,
+):
     save_path = (
         f'{args["output_path"]}/model/diff-params-ARGS={args["arg_num"]}/{sub_class}/'
         f'params-{final}.pt'
     )
-    torch.save(
-        {
-            "n_epoch": epoch,
-            "unet_model_state_dict": unet_model.state_dict(),
-            "seg_model_state_dict": seg_model.state_dict(),
-            "args": args,
-        },
-        save_path,
+    payload = {
+        "n_epoch": epoch,
+        "unet_model_state_dict": unet_model.state_dict(),
+        "seg_model_state_dict": seg_model.state_dict(),
+        "args": args,
+    }
+    if optimizer_ddpm is not None:
+        payload["optimizer_ddpm_state_dict"] = optimizer_ddpm.state_dict()
+    if optimizer_seg is not None:
+        payload["optimizer_seg_state_dict"] = optimizer_seg.state_dict()
+    if scheduler_seg is not None:
+        payload["scheduler_seg_state_dict"] = scheduler_seg.state_dict()
+    torch.save(payload, save_path)
+
+
+def is_class_completed(args, sub_class, class_type):
+    model_dir = f'{args["output_path"]}/model/diff-params-ARGS={args["arg_num"]}/{sub_class}'
+    last_ckpt = os.path.join(model_dir, "params-last.pt")
+    best_ckpt = os.path.join(model_dir, "params-best.pt")
+    out_csv = (
+        f'{args["output_path"]}/metrics/ARGS={args["arg_num"]}/'
+        f'{args["eval_normal_t"]}_{args["eval_noisier_t"]}t_{args["condition_w"]}_'
+        f'{class_type}_image_pixel_auroc_train_mamba.csv'
     )
+    if not (os.path.exists(last_ckpt) and os.path.exists(best_ckpt) and os.path.exists(out_csv)):
+        return False
+    try:
+        df = pd.read_csv(out_csv)
+        return sub_class in set(df["classname"].astype(str).tolist())
+    except Exception:
+        return False
 
 
-def train_one_class(training_loader, testing_loader, args, sub_class, class_type, device):
+def train_one_class(training_loader, testing_loader, args, sub_class, class_type, device, allow_resume=True):
+    if allow_resume and is_class_completed(args, sub_class, class_type):
+        print(
+            f"[{sub_class}] Already completed (params-best.pt, params-last.pt, and summary CSV row exist). Skipping."
+        )
+        return
+
     in_channels = args["channels"]
+    proxy_mode = str(args.get("single_path_proxy_mode", "self")).strip().lower()
+    dual_head_enable = get_arg_bool(args, "single_path_dual_head_enable", False) or (
+        get_arg_bool(args, "diffusion_single_path", False)
+        and proxy_mode in {"dual_head", "dual-head", "dualhead"}
+    )
 
     unet_model = UNetModelMamba(
         img_size=args["img_size"][0],
@@ -447,6 +506,9 @@ def train_one_class(training_loader, testing_loader, args, sub_class, class_type
             get_arg_bool(args, "single_path_feature_distill_enable", False)
             and get_arg_bool(args, "diffusion_single_path", False)
         ),
+        dual_head_enable=dual_head_enable,
+        dual_head_hidden_channels=get_arg_int(args, "single_path_dual_head_hidden_channels", 96),
+        dual_head_backbone_grad_scale=get_arg_float(args, "single_path_dual_head_backbone_grad_scale", 0.0),
     ).to(device)
 
     betas = get_beta_schedule(args["T"], args["beta_schedule"])
@@ -460,7 +522,7 @@ def train_one_class(training_loader, testing_loader, args, sub_class, class_type
     )
 
     seg_model = SegmentationSubNetwork(
-        in_channels=6,
+        in_channels=get_seg_in_channels(args),
         out_channels=1,
         base_channels=get_arg_int(args, "seg_base_channels", 64),
         arch_mode=str(args.get("seg_arch_mode", "legacy")).strip().lower(),
@@ -486,8 +548,15 @@ def train_one_class(training_loader, testing_loader, args, sub_class, class_type
     optimizer_seg = optim.Adam(
         seg_model.parameters(), lr=args["seg_lr"], weight_decay=args["weight_decay"]
     )
+    seg_lr_schedule_mode = str(args.get("seg_lr_schedule_mode", "batch")).strip().lower()
+    if seg_lr_schedule_mode == "epoch":
+        seg_t_max = max(1, get_arg_int(args, "seg_lr_t_max", args["EPOCHS"]))
+        seg_eta_min = get_arg_float(args, "seg_lr_eta_min", 1e-6)
+    else:
+        seg_t_max = max(1, get_arg_int(args, "seg_lr_t_max", 10))
+        seg_eta_min = get_arg_float(args, "seg_lr_eta_min", 0.0)
     scheduler_seg = optim.lr_scheduler.CosineAnnealingLR(
-        optimizer_seg, T_max=10, eta_min=0, last_epoch=-1
+        optimizer_seg, T_max=seg_t_max, eta_min=seg_eta_min, last_epoch=-1
     )
 
     eval_interval = max(1, get_arg_int(args, "eval_interval", 5))
@@ -524,6 +593,75 @@ def train_one_class(training_loader, testing_loader, args, sub_class, class_type
         f'{args["output_path"]}/metrics/ARGS={args["arg_num"]}/'
         f'{sub_class}_eval_history_mamba.csv'
     )
+    model_dir = f'{args["output_path"]}/model/diff-params-ARGS={args["arg_num"]}/{sub_class}'
+    resume_ckpt_path = os.path.join(model_dir, "params-resume.pt")
+    best_ckpt_path = os.path.join(model_dir, "params-best.pt")
+
+    start_epoch = 0
+    if allow_resume:
+        ckpt_to_load = None
+        if os.path.exists(resume_ckpt_path):
+            ckpt_to_load = resume_ckpt_path
+        elif os.path.exists(best_ckpt_path):
+            ckpt_to_load = best_ckpt_path
+
+        if ckpt_to_load is not None:
+            try:
+                ckpt = torch.load(ckpt_to_load, map_location=device, weights_only=False)
+                unet_model.load_state_dict(ckpt["unet_model_state_dict"])
+                seg_model.load_state_dict(ckpt["seg_model_state_dict"])
+                if "optimizer_ddpm_state_dict" in ckpt:
+                    optimizer_ddpm.load_state_dict(ckpt["optimizer_ddpm_state_dict"])
+                if "optimizer_seg_state_dict" in ckpt:
+                    optimizer_seg.load_state_dict(ckpt["optimizer_seg_state_dict"])
+                if "scheduler_seg_state_dict" in ckpt:
+                    scheduler_seg.load_state_dict(ckpt["scheduler_seg_state_dict"])
+                start_epoch = int(ckpt.get("n_epoch", 0))
+                last_epoch_ran = start_epoch
+
+                if os.path.exists(eval_history_csv) and start_epoch > 0:
+                    hist_df = pd.read_csv(eval_history_csv)
+                    hist_df = hist_df[hist_df["epoch"] <= start_epoch].drop_duplicates(
+                        subset=["epoch"], keep="last"
+                    )
+                    hist_df.to_csv(eval_history_csv, index=False)
+                    for _, row in hist_df.iterrows():
+                        eval_count += 1
+                        row_metrics = {
+                            "image_auroc": float(row["Image-AUROC"]),
+                            "pixel_auroc": float(row["Pixel-AUROC"]),
+                            "image_ap": float(row["Image-AP"]),
+                            "pixel_ap": float(row["Pixel-AP"]),
+                            "image_f1": float(row["Image-F1"]),
+                            "pixel_f1": float(row["Pixel-F1"]),
+                        }
+                        row_score = build_monitor_score(row_metrics, args)
+                        if np.isfinite(row_score) and (row_score > best_score + early_stop_min_delta):
+                            best_score = row_score
+                            best_epoch = int(row["epoch"])
+                            best_image_auroc = float(row["Image-AUROC"])
+                            best_pixel_auroc = float(row["Pixel-AUROC"])
+                            no_improve_evals = 0
+                            best_eval_metrics = {
+                                "image_ap": float(row["Image-AP"]),
+                                "pixel_ap": float(row["Pixel-AP"]),
+                                "image_f1": float(row["Image-F1"]),
+                                "pixel_f1": float(row["Pixel-F1"]),
+                                "image_f1_threshold": float(row["Image-BestThreshold"]),
+                                "pixel_f1_threshold": float(row["Pixel-BestThreshold"]),
+                                "fps": float(row["Eval-FPS"]),
+                                "ms_per_img": float(row["Eval-ms-per-img"]),
+                            }
+                        else:
+                            no_improve_evals += 1
+
+                print(
+                    f"[{sub_class}] Resumed from {os.path.basename(ckpt_to_load)} at epoch {start_epoch}/{args['EPOCHS']} "
+                    f"(best_epoch={best_epoch}, best_score={best_score:.2f}, no_improve_evals={no_improve_evals})."
+                )
+            except Exception as e:
+                print(f"[{sub_class}] Warning: failed to resume from {ckpt_to_load}: {e}. Starting from epoch 0.")
+                start_epoch = 0
 
     if early_stop_patience > 0:
         print(
@@ -551,7 +689,7 @@ def train_one_class(training_loader, testing_loader, args, sub_class, class_type
         f"noise={train_loss_w_noise}, focal={train_loss_w_focal}, smooth_l1={train_loss_w_smooth_l1}"
     )
 
-    for epoch in range(0, args["EPOCHS"]):
+    for epoch in range(start_epoch, args["EPOCHS"]):
         last_epoch_ran = epoch + 1
         unet_model.train()
         seg_model.train()
@@ -559,14 +697,20 @@ def train_one_class(training_loader, testing_loader, args, sub_class, class_type
 
         tbar = tqdm(training_loader, desc=f"{sub_class} Epoch {epoch}", leave=False)
         for sample in tbar:
+            clean_image = sample["image"].to(device)
             aug_image = sample["augmented_image"].to(device)
             anomaly_mask = sample["anomaly_mask"].to(device)
             anomaly_label = sample["has_anomaly"].to(device).squeeze()
 
             noise_loss, pred_x0, _normal_t, _x_normal_t, _x_noiser_t = ddpm_sample.norm_guided_one_step_denoising(
-                unet_model, aug_image, anomaly_label, args
+                unet_model,
+                aug_image,
+                anomaly_label,
+                args,
+                clean_x_0=clean_image,
+                anomaly_mask=anomaly_mask,
             )
-            pred_mask = seg_model(torch.cat((aug_image, pred_x0), dim=1))
+            pred_mask = seg_model(build_seg_input(aug_image, pred_x0, args))
 
             focal_loss = loss_focal(pred_mask, anomaly_mask)
             smL1_loss = loss_smL1(pred_mask, anomaly_mask)
@@ -581,10 +725,14 @@ def train_one_class(training_loader, testing_loader, args, sub_class, class_type
             loss.backward()
             optimizer_ddpm.step()
             optimizer_seg.step()
-            scheduler_seg.step()
+            if seg_lr_schedule_mode != "epoch":
+                scheduler_seg.step()
 
             train_loss += loss.item()
             tbar.set_postfix(loss=f"{train_loss:.3f}")
+
+        if seg_lr_schedule_mode == "epoch":
+            scheduler_seg.step()
 
         if (epoch + 1) % eval_interval == 0:
             eval_metrics = evaluate(
@@ -638,7 +786,17 @@ def train_one_class(training_loader, testing_loader, args, sub_class, class_type
             is_improved = np.isfinite(current_score) and (current_score > best_score + early_stop_min_delta)
 
             if is_improved:
-                save_models(unet_model, seg_model, args=args, final="best", epoch=epoch + 1, sub_class=sub_class)
+                save_models(
+                    unet_model,
+                    seg_model,
+                    args=args,
+                    final="best",
+                    epoch=epoch + 1,
+                    sub_class=sub_class,
+                    optimizer_ddpm=optimizer_ddpm,
+                    optimizer_seg=optimizer_seg,
+                    scheduler_seg=scheduler_seg,
+                )
                 best_image_auroc = temp_image_auroc
                 best_pixel_auroc = temp_pixel_auroc
                 best_epoch = epoch + 1
@@ -657,6 +815,18 @@ def train_one_class(training_loader, testing_loader, args, sub_class, class_type
             else:
                 no_improve_evals += 1
 
+            save_models(
+                unet_model,
+                seg_model,
+                args=args,
+                final="resume",
+                epoch=epoch + 1,
+                sub_class=sub_class,
+                optimizer_ddpm=optimizer_ddpm,
+                optimizer_seg=optimizer_seg,
+                scheduler_seg=scheduler_seg,
+            )
+
             if (
                 early_stop_patience > 0
                 and eval_count > early_stop_warmup_evals
@@ -671,6 +841,11 @@ def train_one_class(training_loader, testing_loader, args, sub_class, class_type
                 break
 
     save_models(unet_model, seg_model, args=args, final="last", epoch=last_epoch_ran, sub_class=sub_class)
+    if os.path.exists(resume_ckpt_path):
+        try:
+            os.remove(resume_ckpt_path)
+        except OSError:
+            pass
 
     if early_stopped:
         print(f"[{sub_class}] Training stopped early at epoch {last_epoch_ran}/{args['EPOCHS']}.")
@@ -772,6 +947,7 @@ def main():
     parser = argparse.ArgumentParser(description="Independent training script for Mamba-in-Recon experiments")
     parser.add_argument("--config", default="args/args_mamba_low.json", help="Path to independent args json")
     parser.add_argument("--class-set", default="", help="Comma separated class list. Overrides json key selected_classes")
+    parser.add_argument("--no-resume", action="store_true", help="Disable automatic breakpoint resume and retrain all selected classes from scratch")
     cli_args = parser.parse_args()
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -959,7 +1135,15 @@ def main():
         ]:
             os.makedirs(folder, exist_ok=True)
 
-        train_one_class(train_loader, test_loader, args, sub_class, class_type, device)
+        train_one_class(
+            train_loader,
+            test_loader,
+            args,
+            sub_class,
+            class_type,
+            device,
+            allow_resume=not cli_args.no_resume,
+        )
 
 
 if __name__ == "__main__":
