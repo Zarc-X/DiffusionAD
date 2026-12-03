@@ -183,6 +183,160 @@ class BottleneckMultiScaleContext(nn.Module):
         merged = torch.cat(feats, dim=1)
         return x + self.project(merged)
 
+def _zero_conv(module):
+    for p in module.parameters():
+        p.detach().zero_()
+    return module
+
+
+class LatentDiscrepancyAdapter(nn.Module):
+    """
+    Idea 1: Latent Discrepancy Bridge (LDB) at a single spatial scale (64x64, 32x32, or 16x16).
+    Predicts pre-attention UNet encoder features (f_enc, frozen target -> zero collapse risk)
+    from post-attention UNet decoder features (f_dec) on normal pixels (one-class cosine distillation),
+    and injects the resulting direction-normalized semantic discrepancy into SegmentationSubNetwork.
+    """
+
+    def __init__(self, enc_ch: int, dec_ch: int, seg_ch: int, mid_ch: int = 128):
+        super().__init__()
+        mid_ch = max(32, int(mid_ch))
+        gn_mid = 16 if mid_ch % 16 == 0 else 8
+        self.proj_dec = nn.Sequential(
+            nn.Conv2d(dec_ch, mid_ch, kernel_size=1, bias=False),
+            nn.GroupNorm(gn_mid, mid_ch),
+            nn.SiLU(inplace=True),
+            nn.Conv2d(mid_ch, mid_ch, kernel_size=3, padding=1, groups=mid_ch, bias=False),
+            nn.GroupNorm(gn_mid, mid_ch),
+            nn.SiLU(inplace=True),
+            nn.Conv2d(mid_ch, enc_ch, kernel_size=1, bias=True),
+        )
+        self.fuse_to_seg = nn.Sequential(
+            nn.Conv2d(enc_ch + 1, mid_ch, kernel_size=1, bias=False),
+            nn.BatchNorm2d(mid_ch),
+            nn.SiLU(inplace=True),
+            nn.Conv2d(mid_ch, mid_ch, kernel_size=3, padding=1, groups=mid_ch, bias=False),
+            nn.BatchNorm2d(mid_ch),
+            nn.SiLU(inplace=True),
+            _zero_conv(nn.Conv2d(mid_ch, seg_ch, kernel_size=1, bias=True)),
+        )
+
+    def forward(self, f_enc: torch.Tensor, f_dec: torch.Tensor, target_hw):
+        enc_det = f_enc.detach()
+        dec_det = f_dec.detach()
+        if enc_det.shape[-2:] != target_hw:
+            enc_det = F.interpolate(enc_det, size=target_hw, mode="bilinear", align_corners=False)
+        if dec_det.shape[-2:] != target_hw:
+            dec_det = F.interpolate(dec_det, size=target_hw, mode="bilinear", align_corners=False)
+
+        v_target = F.normalize(enc_det.float(), dim=1, eps=1e-6)
+        dec_norm_in = F.normalize(dec_det.float(), dim=1, eps=1e-6).to(dtype=dec_det.dtype)
+        pred_raw = self.proj_dec(dec_norm_in)
+        u_pred = F.normalize(pred_raw.float(), dim=1, eps=1e-6)
+
+        cos_dist = (1.0 - (u_pred * v_target).sum(dim=1, keepdim=True)).clamp(0.0, 2.0)
+        abs_diff = (u_pred - v_target).abs()
+
+        # Detach distillation discrepancy into seg adapter so seg focal_loss never distorts one-class alignment
+        disc_in = torch.cat([abs_diff.detach(), cos_dist.detach()], dim=1).to(dtype=dec_det.dtype)
+        seg_delta = self.fuse_to_seg(disc_in)
+        return seg_delta, cos_dist
+
+
+class MultiScalePyramidOutHead(nn.Module):
+    """
+    Idea 3 (Part A): Sample-adaptive multi-receptive-field pixel output head.
+    Combines 1x1 (hairline cracks), 3x3 (local edges), DW-5x5 (speckle smoothing),
+    and dilated DW-5x5 (RF=9x9 blotchy/structural anomalies) via global context routing.
+    """
+
+    def __init__(self, in_channels: int, out_channels: int = 1):
+        super().__init__()
+        self.b_1x1 = nn.Conv2d(in_channels, out_channels, kernel_size=1)
+        self.b_3x3 = nn.Conv2d(in_channels, out_channels, kernel_size=3, padding=1)
+        self.b_dw5 = nn.Sequential(
+            nn.Conv2d(in_channels, in_channels, kernel_size=5, padding=2, groups=in_channels, bias=False),
+            nn.BatchNorm2d(in_channels),
+            nn.SiLU(inplace=True),
+            nn.Conv2d(in_channels, out_channels, kernel_size=1),
+        )
+        self.b_dil5 = nn.Sequential(
+            nn.Conv2d(in_channels, in_channels, kernel_size=5, padding=4, dilation=2, groups=in_channels, bias=False),
+            nn.BatchNorm2d(in_channels),
+            nn.SiLU(inplace=True),
+            nn.Conv2d(in_channels, out_channels, kernel_size=1),
+        )
+        hidden = max(16, in_channels // 2)
+        self.router = nn.Sequential(
+            nn.AdaptiveAvgPool2d(1),
+            nn.Conv2d(in_channels, hidden, kernel_size=1),
+            nn.SiLU(inplace=True),
+            _zero_conv(nn.Conv2d(hidden, 4, kernel_size=1)),
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        l1 = self.b_1x1(x)
+        l2 = self.b_3x3(x)
+        l3 = self.b_dw5(x)
+        l4 = self.b_dil5(x)
+        weights = torch.softmax(self.router(x), dim=1)
+        logits = (
+            weights[:, 0:1] * l1
+            + weights[:, 1:2] * l2
+            + weights[:, 2:3] * l3
+            + weights[:, 3:4] * l4
+        )
+        return torch.sigmoid(logits)
+
+
+class DecoupledImageAnomalyHead(nn.Module):
+    """
+    Idea 3 (Part B): Supervised global-local image anomaly classification head.
+    Fuses multi-K pixel score statistics (k=1, 10, 50, 200, 800, mean, std) with deep bottleneck
+    semantic descriptors (b5, b6) using detached inputs so image BCE never blurs pixel localization.
+    """
+
+    def __init__(self, b5_ch: int, b6_ch: int, hidden_dim: int = 64):
+        super().__init__()
+        sem_in = int(b5_ch + b6_ch * 2)
+        self.sem_proj = nn.Sequential(
+            nn.LayerNorm(sem_in),
+            nn.Linear(sem_in, hidden_dim),
+            nn.SiLU(inplace=True),
+        )
+        self.classifier = nn.Sequential(
+            nn.Linear(hidden_dim + 7, 32),
+            nn.SiLU(inplace=True),
+            nn.Linear(32, 1),
+        )
+
+    @staticmethod
+    def _multi_k_stats(mask_prob: torch.Tensor) -> torch.Tensor:
+        flat = mask_prob.detach().flatten(start_dim=1)
+        n_px = flat.shape[1]
+        k_list = [1, min(10, n_px), min(50, n_px), min(200, n_px), min(800, n_px)]
+        k_max = max(k_list)
+        top_vals = torch.topk(flat, k_max, dim=1, largest=True)[0]
+        feats = [top_vals[:, :k].mean(dim=1, keepdim=True) for k in k_list]
+        feats.append(flat.mean(dim=1, keepdim=True))
+        feats.append(flat.std(dim=1, unbiased=False, keepdim=True))
+        return torch.cat(feats, dim=1)
+
+    def forward(self, b5: torch.Tensor, b6: torch.Tensor, out_mask: torch.Tensor) -> torch.Tensor:
+        b5_d = b5.detach()
+        b6_d = b6.detach()
+        sem = torch.cat(
+            [
+                F.adaptive_avg_pool2d(b6_d, 1).flatten(1),
+                F.adaptive_max_pool2d(b6_d, 1).flatten(1),
+                F.adaptive_max_pool2d(b5_d, 1).flatten(1),
+            ],
+            dim=1,
+        )
+        sem_h = self.sem_proj(sem)
+        px_stats = self._multi_k_stats(out_mask)
+        return self.classifier(torch.cat([sem_h, px_stats], dim=1)).squeeze(-1)
+
+
 class SegmentationSubNetwork(nn.Module):
     def __init__(
         self,
@@ -206,6 +360,12 @@ class SegmentationSubNetwork(nn.Module):
         bottleneck_context_enable=False,
         bottleneck_context_dilations="1,2,3",
         bottleneck_context_use_global=True,
+        ldb_enable=False,
+        ldb_enc_channels=None,
+        ldb_dec_channels=None,
+        ldb_proj_channels=128,
+        multiscale_out_enable=False,
+        decoupled_img_head_enable=False,
     ):
         super(SegmentationSubNetwork, self).__init__()
         self.in_channels = int(in_channels)
@@ -241,8 +401,40 @@ class SegmentationSubNetwork(nn.Module):
                 stage_channels=stage_channels,
             )
         else:
-            self.decoder_segment = DecoderSegmentation(base_width, out_channels=out_channels)
+            self.decoder_segment = DecoderSegmentation(
+                base_width,
+                out_channels=out_channels,
+                multiscale_out_enable=_parse_bool(multiscale_out_enable, default=False),
+            )
         self.out_features = out_features
+
+        # Idea 1: Latent Discrepancy Bridge adapters at b3 (ds=4, 64x64), b4 (ds=8, 32x32), b5 (ds=16, 16x16)
+        self.ldb_enable = _parse_bool(ldb_enable, default=False)
+        self._last_ldb_cos_dists = []
+        if self.ldb_enable:
+            enc_map = ldb_enc_channels or {4: 256, 8: 256, 16: 512}
+            dec_map = ldb_dec_channels or {4: 256, 8: 512, 16: 512}
+            mid_ch = max(32, int(ldb_proj_channels))
+            self.ldb_adapters = nn.ModuleDict(
+                {
+                    "4": LatentDiscrepancyAdapter(enc_map[4], dec_map[4], base_width * 4, mid_ch=mid_ch),
+                    "8": LatentDiscrepancyAdapter(enc_map[8], dec_map[8], base_width * 8, mid_ch=mid_ch),
+                    "16": LatentDiscrepancyAdapter(enc_map[16], dec_map[16], base_width * 8, mid_ch=mid_ch),
+                }
+            )
+        else:
+            self.ldb_adapters = None
+
+        # Idea 3: Decoupled global-local image anomaly head
+        self.decoupled_img_head_enable = _parse_bool(decoupled_img_head_enable, default=False)
+        self._last_image_logit = None
+        if self.decoupled_img_head_enable:
+            self.image_anomaly_head = DecoupledImageAnomalyHead(
+                b5_ch=base_width * 8,
+                b6_ch=base_width * 8,
+            )
+        else:
+            self.image_anomaly_head = None
 
         # Optional lightweight dual-input fusion before the shared encoder.
         self.lite_pair_channels = None
@@ -338,11 +530,34 @@ class SegmentationSubNetwork(nn.Module):
         )
         return self.lite_fuse(fused)
 
-    def forward(self, x):
+    def get_last_ldb_cos_dists(self):
+        return self._last_ldb_cos_dists
+
+    def get_last_image_logit(self):
+        return self._last_image_logit
+
+    def forward(self, x, bridge_features=None):
         if self.arch_mode == "lite_dual":
             x = self._forward_lite_dual_input(x)
 
-        b1,b2,b3,b4,b5,b6 = self.encoder_segment(x)
+        b1, b2, b3, b4, b5, b6 = self.encoder_segment(x)
+
+        self._last_ldb_cos_dists = []
+        if self.ldb_adapters is not None and bridge_features is not None:
+            cos_list = []
+            if 4 in bridge_features:
+                d3, c3 = self.ldb_adapters["4"](bridge_features[4][0], bridge_features[4][1], b3.shape[-2:])
+                b3 = b3 + d3
+                cos_list.append(c3)
+            if 8 in bridge_features:
+                d4, c4 = self.ldb_adapters["8"](bridge_features[8][0], bridge_features[8][1], b4.shape[-2:])
+                b4 = b4 + d4
+                cos_list.append(c4)
+            if 16 in bridge_features:
+                d5, c5 = self.ldb_adapters["16"](bridge_features[16][0], bridge_features[16][1], b5.shape[-2:])
+                b5 = b5 + d5
+                cos_list.append(c5)
+            self._last_ldb_cos_dists = cos_list
 
         if self.lite_context is not None:
             b6 = self.lite_context(b6)
@@ -359,7 +574,12 @@ class SegmentationSubNetwork(nn.Module):
                 max=1.0,
             )
         else:
-            output_segment = self.decoder_segment(b1,b2,b3,b4,b5,b6)
+            output_segment = self.decoder_segment(b1, b2, b3, b4, b5, b6)
+
+        if self.image_anomaly_head is not None:
+            self._last_image_logit = self.image_anomaly_head(b5, b6, output_segment)
+        else:
+            self._last_image_logit = None
 
         if self.out_features:
             return output_segment, b2, b3, b4, b5, b6
@@ -532,7 +752,7 @@ class DecoderSegmentationUNet3Plus(nn.Module):
         return out
 
 class DecoderSegmentation(nn.Module):
-    def __init__(self, base_width, out_channels=1):  
+    def __init__(self, base_width, out_channels=1, multiscale_out_enable=False):
         super(DecoderSegmentation, self).__init__()
 
         self.up_b = nn.Sequential(nn.Upsample(scale_factor=2, mode='bilinear', align_corners=True),
@@ -605,9 +825,13 @@ class DecoderSegmentation(nn.Module):
 
 
 
-        self.fin_out = nn.Sequential(nn.Conv2d(base_width, out_channels, kernel_size=3, padding=1)
-        ,nn.Sigmoid()
-        )
+        if multiscale_out_enable:
+            self.fin_out = MultiScalePyramidOutHead(base_width, out_channels=out_channels)
+        else:
+            self.fin_out = nn.Sequential(
+                nn.Conv2d(base_width, out_channels, kernel_size=3, padding=1),
+                nn.Sigmoid(),
+            )
 
     def forward(self, b1,b2,b3,b4,b5,b6, return_feature=False):
         up_b = self.up_b(b6)

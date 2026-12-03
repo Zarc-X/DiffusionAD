@@ -1,11 +1,11 @@
 {
-    "arg_num": "mamba_low_unidir_singlepath_tschedule_hard_w3",
+    "arg_num": "attn_unidir_singlepath_tschedule_visa_allcls",
     "img_size": [
         256,
         256
     ],
     "Batch_Size": 8,
-    "EPOCHS": 300,
+    "EPOCHS": 400,
     "eval_interval": 5,
     "early_stop_patience": 30,
     "early_stop_min_delta": 0.0,
@@ -40,7 +40,7 @@
     "noise_fn": "gauss",
     "channels": 3,
     "mvtec_root_path": "/root/autodl-tmp/mvtec_anomaly_detection",
-    "visa_root_path": "datasets/VisA_1class/1cls",
+    "visa_root_path": "/root/autodl-tmp/VisA",
     "dagm_root_path": "datasets/dagm",
     "mpdd_root_path": "datasets/mpdd",
     "anomaly_source_path": "datasets/DTD",
@@ -56,7 +56,7 @@
     "torch_sharing_strategy": "file_system",
     "seed": 42,
     "deterministic": 1,
-    "recon_mamba_mode": "low",
+    "recon_mamba_mode": "none",
     "mamba_resolutions": "32,16,8",
     "mamba_d_state": 16,
     "mamba_d_conv": 4,
@@ -72,9 +72,9 @@
     "single_path_residual_scale": 1.0,
     "single_path_loss_scale": 2.0,
     "single_path_condition_w_scale": 1.0,
-    "train_loss_w_noise": 1.15,
-    "train_loss_w_focal": 5.6,
-    "train_loss_w_smooth_l1": 1.2,
+    "train_loss_w_noise": 1.0,
+    "train_loss_w_focal": 5.0,
+    "train_loss_w_smooth_l1": 1.0,
     "guidance_timestep_schedule_enable": 1,
     "guidance_timestep_schedule_t1": 90,
     "guidance_timestep_schedule_t2": 220,
@@ -93,10 +93,17 @@
     "single_path_distill_normalize": 1,
     "single_path_distill_eps": 1e-6,
     "selected_classes": [
-        "screw",
-        "transistor",
-        "leather",
-        "carpet",
-        "wood"
+        "candle",
+        "capsules",
+        "cashew",
+        "chewinggum",
+        "fryum",
+        "macaroni1",
+        "macaroni2",
+        "pcb1",
+        "pcb2",
+        "pcb3",
+        "pcb4",
+        "pipe_fryum"
     ]
 }

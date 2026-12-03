@@ -227,6 +227,12 @@ def build_unet_model(args, device, unet_impl):
     )
     dual_head_hidden = get_arg_int(args, "single_path_dual_head_hidden_channels", 96)
     dual_head_grad_scale = get_arg_float(args, "single_path_dual_head_backbone_grad_scale", 0.0)
+    ldb_enable = get_arg_bool(args, "ldb_enable", False)
+    cgsc_enable = get_arg_bool(args, "cgsc_enable", False)
+    cgsc_gate_hidden = get_arg_int(args, "cgsc_gate_hidden", 48)
+    cgsc_max_suppress = get_arg_float(args, "cgsc_max_suppress", 0.85)
+    fast_256_enable = get_arg_bool(args, "unet_fast_256_enable", False)
+    fast_256_kernel = get_arg_int(args, "unet_fast_256_kernel", 5)
 
     if unet_impl == "baseline":
         return UNetModel(
@@ -240,6 +246,12 @@ def build_unet_model(args, device, unet_impl):
             dual_head_enable=dual_head_enable,
             dual_head_hidden_channels=dual_head_hidden,
             dual_head_backbone_grad_scale=dual_head_grad_scale,
+            cache_bridge_features=ldb_enable,
+            cgsc_enable=cgsc_enable,
+            cgsc_gate_hidden=cgsc_gate_hidden,
+            cgsc_max_suppress=cgsc_max_suppress,
+            fast_256_enable=fast_256_enable,
+            fast_256_kernel=fast_256_kernel,
         ).to(device)
 
     if unet_impl == "mamba":
@@ -267,6 +279,12 @@ def build_unet_model(args, device, unet_impl):
             dual_head_enable=dual_head_enable,
             dual_head_hidden_channels=dual_head_hidden,
             dual_head_backbone_grad_scale=dual_head_grad_scale,
+            cache_bridge_features=ldb_enable,
+            cgsc_enable=cgsc_enable,
+            cgsc_gate_hidden=cgsc_gate_hidden,
+            cgsc_max_suppress=cgsc_max_suppress,
+            fast_256_enable=fast_256_enable,
+            fast_256_kernel=fast_256_kernel,
         ).to(device)
 
     raise ValueError(f"Unsupported unet implementation: {unet_impl}")
@@ -355,7 +373,8 @@ def run_one_forward(ddpm_sample, unet_model, seg_model, image_cpu, args, device,
                 unet_model, image, normal_t_tensor, noiser_t_tensor, args
             )
 
-            _pred_mask = seg_model(build_seg_input(image, pred_x_0_condition, args))
+            bridge_feats = unet_model.get_bridge_features() if hasattr(unet_model, "get_bridge_features") else None
+            _pred_mask = seg_model(build_seg_input(image, pred_x_0_condition, args), bridge_features=bridge_feats)
 
     if device.type == "cuda":
         torch.cuda.synchronize()
@@ -398,7 +417,21 @@ def benchmark_one_class(
         timed_images = cached_images
 
     unet_model = build_unet_model(args, device, unet_impl)
-    seg_model = SegmentationSubNetwork(in_channels=get_seg_in_channels(args), out_channels=1).to(device)
+    ldb_enable = get_arg_bool(args, "ldb_enable", False)
+    seg_decoupled_head_enable = get_arg_bool(args, "seg_decoupled_head_enable", False)
+    seg_multiscale_out_enable = get_arg_bool(
+        args, "seg_multiscale_out_enable", seg_decoupled_head_enable
+    )
+    seg_model = SegmentationSubNetwork(
+        in_channels=get_seg_in_channels(args),
+        out_channels=1,
+        ldb_enable=ldb_enable,
+        ldb_enc_channels=getattr(unet_model, "bridge_enc_channels", None),
+        ldb_dec_channels=getattr(unet_model, "bridge_dec_channels", None),
+        ldb_proj_channels=get_arg_int(args, "ldb_proj_channels", 128),
+        multiscale_out_enable=seg_multiscale_out_enable,
+        decoupled_img_head_enable=seg_decoupled_head_enable,
+    ).to(device)
     unet_model.load_state_dict(checkpoint["unet_model_state_dict"])
     seg_model.load_state_dict(checkpoint["seg_model_state_dict"])
     unet_model.eval()

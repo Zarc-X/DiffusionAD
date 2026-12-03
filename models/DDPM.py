@@ -960,6 +960,55 @@ class GaussianDiffusionModel:
             + gate_sup_weight * loss_gate
         )
 
+    def _calc_cgsc_gate_loss(self, model, anomaly_mask, args):
+        if not self._get_arg_bool(args, "cgsc_enable", False):
+            return None
+        raw_model = model.module if hasattr(model, "module") else model
+        cgsc_aux_list = getattr(raw_model, "_last_cgsc_logits", None)
+        if not cgsc_aux_list:
+            return None
+
+        per_gate_losses = []
+        for item in cgsc_aux_list:
+            logit = item["logit"]
+            hallu_s = item["hallu_s"]
+            target_s = item["target_s"]
+            h_sz, w_sz = logit.shape[-2:]
+
+            if anomaly_mask is not None:
+                fg = anomaly_mask.to(dtype=logit.dtype, device=logit.device)
+                if fg.ndim == 3:
+                    fg = fg.unsqueeze(1)
+                if fg.shape[-2:] != (h_sz, w_sz):
+                    fg = F.interpolate(fg.float(), size=(h_sz, w_sz), mode="bilinear", align_corners=False)
+                fg = fg.clamp(0.0, 1.0)
+                bg = (1.0 - fg).clamp(0.0, 1.0)
+            else:
+                fg = None
+                bg = None
+
+            # 1) Train hallu_proj strictly on normal background pixels (M == 0)
+            mse_map = (hallu_s - target_s).square()
+            cos_map = 1.0 - F.cosine_similarity(hallu_s.float(), target_s.float(), dim=1, eps=1e-6).unsqueeze(1)
+            hallu_err = mse_map.mean(dim=1, keepdim=True) + 0.5 * cos_map.to(dtype=logit.dtype)
+            loss_hallu = self._masked_mean(hallu_err, bg) if bg is not None else hallu_err.mean()
+
+            # 2) Train gate_net with balanced BG/FG BCE so gate -> 1 on normal and -> 1-max_suppress on anomalies
+            bce_bg = F.binary_cross_entropy_with_logits(logit, torch.zeros_like(logit), reduction="none")
+            bce_fg = F.binary_cross_entropy_with_logits(logit, torch.ones_like(logit), reduction="none")
+            if bg is not None and fg is not None:
+                loss_gate = self._masked_mean(bce_bg, bg)
+                if fg.sum() > 1e-4:
+                    loss_gate = 0.5 * loss_gate + 0.5 * self._masked_mean(bce_fg, fg)
+            else:
+                loss_gate = bce_bg.mean()
+
+            per_gate_losses.append(loss_hallu + loss_gate)
+
+        if not per_gate_losses:
+            return None
+        return torch.stack(per_gate_losses, dim=0).mean()
+
     def norm_guided_one_step_denoising(self, model, x_0, anomaly_label, args, clean_x_0=None, anomaly_mask=None):
         # two-scale t
         normal_t = torch.randint(0, args["less_t_range"], (x_0.shape[0],),device=x_0.device)
@@ -1075,10 +1124,18 @@ class GaussianDiffusionModel:
                 if maybe_feat_loss is not None:
                     feature_distill_loss = maybe_feat_loss
 
+            cgsc_loss = x_normal_t.new_zeros(())
+            cgsc_loss_weight = self._get_arg_float(args, "cgsc_loss_weight", 0.3)
+            if self._get_arg_bool(args, "cgsc_enable", False) and cgsc_loss_weight > 0.0:
+                maybe_cgsc = self._calc_cgsc_gate_loss(model, anomaly_mask, args)
+                if maybe_cgsc is not None:
+                    cgsc_loss = maybe_cgsc
+
             distill_weight = self._get_arg_float(args, "single_path_distill_weight", 0.0)
             loss = (
                     normal_noise_loss
                     + dual_head_loss_weight * dual_head_loss
+                    + cgsc_loss_weight * cgsc_loss
                     + distill_weight * distill_loss
                     + feature_distill_weight * feature_distill_loss
             )

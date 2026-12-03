@@ -6,7 +6,9 @@ from torch import nn
 
 from models.Recon_subnetwork import (
     AttentionBlock,
+    CoherenceSkipGate,
     DualStructureHead,
+    FastFullResDWBlock,
     GroupNorm32,
     PositionalEmbedding,
     ResBlock,
@@ -261,6 +263,12 @@ class UNetModelMamba(nn.Module):
         dual_head_enable=False,
         dual_head_hidden_channels=96,
         dual_head_backbone_grad_scale=0.2,
+        cache_bridge_features=False,
+        cgsc_enable=False,
+        cgsc_gate_hidden=32,
+        cgsc_max_suppress=0.85,
+        fast_256_enable=False,
+        fast_256_kernel=5,
     ):
         super().__init__()
         self.dtype = torch.float32
@@ -313,6 +321,15 @@ class UNetModelMamba(nn.Module):
         self.mamba_hybrid_gate_mode = str(mamba_hybrid_gate_mode).strip().lower()
         self.mamba_hybrid_gate_hidden_ratio = float(mamba_hybrid_gate_hidden_ratio)
         self.return_multiscale_features = bool(return_multiscale_features)
+        self.cache_bridge_features = bool(cache_bridge_features)
+        self.cgsc_enable = bool(cgsc_enable)
+        self.fast_256_enable = bool(fast_256_enable)
+        self.fast_256_kernel = int(fast_256_kernel)
+        self.bridge_target_ds = (4, 8, 16)
+        self.bridge_down_indices = {}
+        self.bridge_up_indices = {}
+        self.bridge_enc_channels = {}
+        self.bridge_dec_channels = {}
 
         time_embed_dim = base_channels * 4
         self.time_embedding = nn.Sequential(
@@ -331,14 +348,22 @@ class UNetModelMamba(nn.Module):
 
         for i, mult in enumerate(channel_mults):
             for _ in range(num_res_blocks):
-                layers = [
-                    ResBlock(
+                if self.fast_256_enable and ds == 1:
+                    res_blk = FastFullResDWBlock(
+                        ch,
+                        time_embed_dim=time_embed_dim,
+                        dropout=dropout,
+                        out_channels=base_channels * mult,
+                        kernel_size=self.fast_256_kernel,
+                    )
+                else:
+                    res_blk = ResBlock(
                         ch,
                         time_embed_dim=time_embed_dim,
                         out_channels=base_channels * mult,
                         dropout=dropout,
                     )
-                ]
+                layers = [res_blk]
                 ch = base_channels * mult
 
                 context = self._build_context_block(ch=ch, ds=ds)
@@ -347,6 +372,10 @@ class UNetModelMamba(nn.Module):
 
                 self.down.append(TimestepEmbedSequential(*layers))
                 channels.append(ch)
+
+            if ds in self.bridge_target_ds:
+                self.bridge_down_indices[ds] = len(self.down) - 1
+                self.bridge_enc_channels[ds] = int(ch)
 
             if i != len(channel_mults) - 1:
                 out_channels = ch
@@ -397,6 +426,7 @@ class UNetModelMamba(nn.Module):
         self.middle = TimestepEmbedSequential(*middle_layers)
 
         self.up = nn.ModuleList([])
+        self.cgsc_gates = nn.ModuleDict()
         min_attn_ds = min(self.attention_ds) if len(self.attention_ds) > 0 else 8
         self.dual_head_deep_up_idx = -1
         self.dual_head_deep_channels = int(ch)
@@ -404,21 +434,40 @@ class UNetModelMamba(nn.Module):
         for i, mult in reversed(list(enumerate(channel_mults))):
             for j in range(num_res_blocks + 1):
                 inp_chs = channels.pop()
-                layers = [
-                    ResBlock(
+                prev_ch = int(ch)
+                pre_up_ds = ds
+                up_block_idx = len(self.up)
+                if self.cgsc_enable and (pre_up_ds in {2, 4}) and (pre_up_ds not in self.attention_ds):
+                    self.cgsc_gates[str(up_block_idx)] = CoherenceSkipGate(
+                        dec_ch=prev_ch,
+                        skip_ch=int(inp_chs),
+                        hidden_ch=int(cgsc_gate_hidden),
+                        max_suppress=float(cgsc_max_suppress),
+                    )
+
+                if self.fast_256_enable and pre_up_ds == 1:
+                    res_blk = FastFullResDWBlock(
+                        ch + inp_chs,
+                        time_embed_dim=time_embed_dim,
+                        dropout=dropout,
+                        out_channels=base_channels * mult,
+                        kernel_size=self.fast_256_kernel,
+                    )
+                else:
+                    res_blk = ResBlock(
                         ch + inp_chs,
                         time_embed_dim=time_embed_dim,
                         out_channels=base_channels * mult,
                         dropout=dropout,
                     )
-                ]
+                layers = [res_blk]
                 ch = base_channels * mult
 
                 context = self._build_context_block(ch=ch, ds=ds)
                 if context is not None:
                     layers.append(context)
 
-                pre_up_ds = ds
+                did_upsample = False
                 if i and j == num_res_blocks:
                     out_channels = ch
                     layers.append(
@@ -431,7 +480,11 @@ class UNetModelMamba(nn.Module):
                         )
                     )
                     ds //= 2
+                    did_upsample = True
                 self.up.append(TimestepEmbedSequential(*layers))
+                if did_upsample and ds in self.bridge_target_ds:
+                    self.bridge_up_indices[ds] = len(self.up) - 1
+                    self.bridge_dec_channels[ds] = int(ch)
                 if pre_up_ds >= min_attn_ds:
                     self.dual_head_deep_up_idx = len(self.up) - 1
                     self.dual_head_deep_channels = int(ch)
@@ -448,6 +501,8 @@ class UNetModelMamba(nn.Module):
 
         self.dual_head_enable = bool(dual_head_enable)
         self._last_aux_out = None
+        self._last_bridge_features = None
+        self._last_cgsc_logits = []
         if self.dual_head_enable:
             self.aux_struct_head = DualStructureHead(
                 final_ch=int(base_channels * channel_mults[0]),
@@ -458,6 +513,12 @@ class UNetModelMamba(nn.Module):
             )
         else:
             self.aux_struct_head = None
+
+    def get_bridge_features(self):
+        return self._last_bridge_features
+
+    def get_last_cgsc_logits(self):
+        return self._last_cgsc_logits
 
     def _build_context_block(self, ch, ds, force_attention_fallback=False):
         use_attention = ds in self.attention_ds
@@ -513,21 +574,46 @@ class UNetModelMamba(nn.Module):
         time_embed = self.time_embedding(time)
 
         skips = []
+        enc_bridge = {}
+        dec_bridge = {}
+        cgsc_logits = []
+        inv_down_map = {idx: ds for ds, idx in self.bridge_down_indices.items()} if self.cache_bridge_features else {}
+        inv_up_map = {idx: ds for ds, idx in self.bridge_up_indices.items()} if self.cache_bridge_features else {}
+
         h = x.type(self.dtype)
         decoder_feats = []
-        for module in self.down:
+        for down_idx, module in enumerate(self.down):
             h = module(h, time_embed)
             skips.append(h)
+            if down_idx in inv_down_map:
+                enc_bridge[inv_down_map[down_idx]] = h.detach()
 
         h = self.middle(h, time_embed)
 
         h_deep = None
         for up_idx, module in enumerate(self.up):
-            h = torch.cat([h, skips.pop()], dim=1)
+            sk = skips.pop()
+            gate_key = str(up_idx)
+            if gate_key in self.cgsc_gates:
+                sk, gate_logit = self.cgsc_gates[gate_key](h, sk)
+                cgsc_logits.append(gate_logit)
+            h = torch.cat([h, sk], dim=1)
             h = module(h, time_embed)
             decoder_feats.append(h)
+            if up_idx in inv_up_map:
+                dec_bridge[inv_up_map[up_idx]] = h.detach()
             if up_idx == self.dual_head_deep_up_idx:
                 h_deep = h
+
+        self._last_cgsc_logits = cgsc_logits
+        if self.cache_bridge_features:
+            self._last_bridge_features = {
+                ds: (enc_bridge[ds], dec_bridge[ds])
+                for ds in self.bridge_target_ds
+                if ds in enc_bridge and ds in dec_bridge
+            }
+        else:
+            self._last_bridge_features = None
 
         h = h.type(x.dtype)
         if self.aux_struct_head is not None:

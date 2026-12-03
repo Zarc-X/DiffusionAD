@@ -1,2 +1,0 @@
-python train_mamba_recon.py --config args_mamba_hybrid_unidir_singlepath_tschedule_gateexpr.json
-python train_mamba_recon.py --config args_mamba_hybrid_unidir_singlepath_tschedule_featdistill.json

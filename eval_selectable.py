@@ -316,6 +316,12 @@ def build_unet_model(args, device, unet_impl):
     )
     dual_head_hidden = get_arg_int(args, "single_path_dual_head_hidden_channels", 96)
     dual_head_grad_scale = get_arg_float(args, "single_path_dual_head_backbone_grad_scale", 0.0)
+    ldb_enable = get_arg_bool(args, "ldb_enable", False)
+    cgsc_enable = get_arg_bool(args, "cgsc_enable", False)
+    cgsc_gate_hidden = get_arg_int(args, "cgsc_gate_hidden", 48)
+    cgsc_max_suppress = get_arg_float(args, "cgsc_max_suppress", 0.85)
+    fast_256_enable = get_arg_bool(args, "unet_fast_256_enable", False)
+    fast_256_kernel = get_arg_int(args, "unet_fast_256_kernel", 5)
 
     if unet_impl == "baseline":
         return UNetModel(
@@ -329,6 +335,12 @@ def build_unet_model(args, device, unet_impl):
             dual_head_enable=dual_head_enable,
             dual_head_hidden_channels=dual_head_hidden,
             dual_head_backbone_grad_scale=dual_head_grad_scale,
+            cache_bridge_features=ldb_enable,
+            cgsc_enable=cgsc_enable,
+            cgsc_gate_hidden=cgsc_gate_hidden,
+            cgsc_max_suppress=cgsc_max_suppress,
+            fast_256_enable=fast_256_enable,
+            fast_256_kernel=fast_256_kernel,
         ).to(device)
 
     if unet_impl == "mamba":
@@ -361,6 +373,12 @@ def build_unet_model(args, device, unet_impl):
             dual_head_enable=dual_head_enable,
             dual_head_hidden_channels=dual_head_hidden,
             dual_head_backbone_grad_scale=dual_head_grad_scale,
+            cache_bridge_features=ldb_enable,
+            cgsc_enable=cgsc_enable,
+            cgsc_gate_hidden=cgsc_gate_hidden,
+            cgsc_max_suppress=cgsc_max_suppress,
+            fast_256_enable=fast_256_enable,
+            fast_256_kernel=fast_256_kernel,
         ).to(device)
 
     if unet_impl == "mamba_compromise":
@@ -470,7 +488,8 @@ def evaluate_one_class(
             unet_model, image, normal_t_tensor, noiser_t_tensor, args
         )
 
-        pred_mask = seg_model(build_seg_input(image, pred_x_0_condition, args))
+        bridge_feats = unet_model.get_bridge_features() if hasattr(unet_model, "get_bridge_features") else None
+        pred_mask = seg_model(build_seg_input(image, pred_x_0_condition, args), bridge_features=bridge_feats)
         out_mask = pred_mask
 
         gt_matrix_pixel.extend(gt_mask[0].detach().cpu().numpy().astype(int))
@@ -478,7 +497,14 @@ def evaluate_one_class(
 
         topk_out_mask = torch.flatten(out_mask[0], start_dim=1)
         topk_out_mask = torch.topk(topk_out_mask, 50, dim=1, largest=True)[0]
-        image_score = torch.mean(topk_out_mask)
+        top50_score = torch.mean(topk_out_mask)
+        img_logit = seg_model.get_last_image_logit() if hasattr(seg_model, "get_last_image_logit") else None
+        if img_logit is not None:
+            score_alpha = get_arg_float(args, "seg_img_score_alpha", 0.5)
+            head_prob = torch.sigmoid(img_logit[0]).view_as(top50_score)
+            image_score = (1.0 - score_alpha) * top50_score + score_alpha * head_prob
+        else:
+            image_score = top50_score
 
         total_image_pred = np.append(total_image_pred, image_score.detach().cpu().numpy())
         total_image_gt = np.append(total_image_gt, target[0].detach().cpu().numpy())
@@ -667,6 +693,11 @@ def main():
         )
 
         unet_model = build_unet_model(args, device, unet_impl)
+        ldb_enable = get_arg_bool(args, "ldb_enable", False)
+        seg_decoupled_head_enable = get_arg_bool(args, "seg_decoupled_head_enable", False)
+        seg_multiscale_out_enable = get_arg_bool(
+            args, "seg_multiscale_out_enable", seg_decoupled_head_enable
+        )
         seg_model = SegmentationSubNetwork(
             in_channels=get_seg_in_channels(args),
             out_channels=1,
@@ -686,6 +717,12 @@ def main():
             bottleneck_context_enable=get_arg_bool(args, "seg_bottleneck_context_enable", False),
             bottleneck_context_dilations=str(args.get("seg_bottleneck_context_dilations", "1,2,3")),
             bottleneck_context_use_global=get_arg_bool(args, "seg_bottleneck_context_use_global", True),
+            ldb_enable=ldb_enable,
+            ldb_enc_channels=getattr(unet_model, "bridge_enc_channels", None),
+            ldb_dec_channels=getattr(unet_model, "bridge_dec_channels", None),
+            ldb_proj_channels=get_arg_int(args, "ldb_proj_channels", 128),
+            multiscale_out_enable=seg_multiscale_out_enable,
+            decoupled_img_head_enable=seg_decoupled_head_enable,
         ).to(device)
 
         unet_model.load_state_dict(checkpoint["unet_model_state_dict"])

@@ -325,6 +325,31 @@ def build_seg_input(image, pred_x0, args):
     return torch.cat((image, pred_x0), dim=1)
 
 
+def calc_ldb_align_loss(seg_model, anomaly_mask):
+    raw_seg = seg_model.module if hasattr(seg_model, "module") else seg_model
+    cos_dists = raw_seg.get_last_ldb_cos_dists() if hasattr(raw_seg, "get_last_ldb_cos_dists") else None
+    if not cos_dists:
+        return None
+
+    losses = []
+    for cos_map in cos_dists:
+        if anomaly_mask is not None:
+            fg = anomaly_mask.to(dtype=cos_map.dtype, device=cos_map.device)
+            if fg.ndim == 3:
+                fg = fg.unsqueeze(1)
+            if fg.shape[-2:] != cos_map.shape[-2:]:
+                fg = F.interpolate(fg.float(), size=cos_map.shape[-2:], mode="bilinear", align_corners=False)
+            bg = (1.0 - fg.clamp(0.0, 1.0)).clamp(0.0, 1.0)
+            denom = bg.sum()
+            if denom > 1e-6:
+                losses.append((cos_map * bg).sum() / (denom + 1e-6))
+            else:
+                losses.append(cos_map.new_zeros(()))
+        else:
+            losses.append(cos_map.mean())
+    return torch.stack(losses, dim=0).mean()
+
+
 def evaluate(testing_dataset_loader, args, unet_model, seg_model, sub_class, device):
     unet_model.eval()
     seg_model.eval()
@@ -372,7 +397,8 @@ def evaluate(testing_dataset_loader, args, unet_model, seg_model, sub_class, dev
                 _pred_x_t_noisier,
             ) = ddpm_sample.norm_guided_one_step_denoising_eval(unet_model, image, normal_t_tensor, noiser_t_tensor, args)
 
-            pred_mask = seg_model(build_seg_input(image, pred_x_0_condition, args))
+            bridge_feats = unet_model.get_bridge_features() if hasattr(unet_model, "get_bridge_features") else None
+            pred_mask = seg_model(build_seg_input(image, pred_x_0_condition, args), bridge_features=bridge_feats)
             out_mask = pred_mask
 
             if device.type == "cuda":
@@ -386,7 +412,14 @@ def evaluate(testing_dataset_loader, args, unet_model, seg_model, sub_class, dev
 
             topk_out_mask = torch.flatten(out_mask[0], start_dim=1)
             topk_out_mask = torch.topk(topk_out_mask, 50, dim=1, largest=True)[0]
-            image_score = torch.mean(topk_out_mask)
+            top50_score = torch.mean(topk_out_mask)
+            img_logit = seg_model.get_last_image_logit() if hasattr(seg_model, "get_last_image_logit") else None
+            if img_logit is not None:
+                score_alpha = get_arg_float(args, "seg_img_score_alpha", 0.5)
+                head_prob = torch.sigmoid(img_logit[0]).view_as(top50_score)
+                image_score = (1.0 - score_alpha) * top50_score + score_alpha * head_prob
+            else:
+                image_score = top50_score
 
             total_image_pred = np.append(total_image_pred, image_score.detach().cpu().numpy())
             total_image_gt = np.append(total_image_gt, target[0].detach().cpu().numpy())
@@ -479,6 +512,13 @@ def train_one_class(training_loader, testing_loader, args, sub_class, class_type
         get_arg_bool(args, "diffusion_single_path", False)
         and proxy_mode in {"dual_head", "dual-head", "dualhead"}
     )
+    ldb_enable = get_arg_bool(args, "ldb_enable", False)
+    cgsc_enable = get_arg_bool(args, "cgsc_enable", False)
+    fast_256_enable = get_arg_bool(args, "unet_fast_256_enable", False)
+    seg_decoupled_head_enable = get_arg_bool(args, "seg_decoupled_head_enable", False)
+    seg_multiscale_out_enable = get_arg_bool(
+        args, "seg_multiscale_out_enable", seg_decoupled_head_enable
+    )
 
     unet_model = UNetModelMamba(
         img_size=args["img_size"][0],
@@ -509,6 +549,12 @@ def train_one_class(training_loader, testing_loader, args, sub_class, class_type
         dual_head_enable=dual_head_enable,
         dual_head_hidden_channels=get_arg_int(args, "single_path_dual_head_hidden_channels", 96),
         dual_head_backbone_grad_scale=get_arg_float(args, "single_path_dual_head_backbone_grad_scale", 0.0),
+        cache_bridge_features=ldb_enable,
+        cgsc_enable=cgsc_enable,
+        cgsc_gate_hidden=get_arg_int(args, "cgsc_gate_hidden", 48),
+        cgsc_max_suppress=get_arg_float(args, "cgsc_max_suppress", 0.85),
+        fast_256_enable=fast_256_enable,
+        fast_256_kernel=get_arg_int(args, "unet_fast_256_kernel", 5),
     ).to(device)
 
     betas = get_beta_schedule(args["T"], args["beta_schedule"])
@@ -540,14 +586,36 @@ def train_one_class(training_loader, testing_loader, args, sub_class, class_type
         bottleneck_context_enable=get_arg_bool(args, "seg_bottleneck_context_enable", False),
         bottleneck_context_dilations=str(args.get("seg_bottleneck_context_dilations", "1,2,3")),
         bottleneck_context_use_global=get_arg_bool(args, "seg_bottleneck_context_use_global", True),
+        ldb_enable=ldb_enable,
+        ldb_enc_channels=unet_model.bridge_enc_channels,
+        ldb_dec_channels=unet_model.bridge_dec_channels,
+        ldb_proj_channels=get_arg_int(args, "ldb_proj_channels", 128),
+        multiscale_out_enable=seg_multiscale_out_enable,
+        decoupled_img_head_enable=seg_decoupled_head_enable,
     ).to(device)
 
     optimizer_ddpm = optim.Adam(
         unet_model.parameters(), lr=args["diffusion_lr"], weight_decay=args["weight_decay"]
     )
-    optimizer_seg = optim.Adam(
-        seg_model.parameters(), lr=args["seg_lr"], weight_decay=args["weight_decay"]
-    )
+    if ldb_enable or seg_decoupled_head_enable:
+        aux_lr = get_arg_float(args, "seg_aux_lr", args["diffusion_lr"])
+        base_params, aux_params = [], []
+        for pname, p in seg_model.named_parameters():
+            if pname.startswith("ldb_adapters.") or pname.startswith("image_anomaly_head."):
+                aux_params.append(p)
+            else:
+                base_params.append(p)
+        optimizer_seg = optim.Adam(
+            [
+                {"params": base_params, "lr": args["seg_lr"]},
+                {"params": aux_params, "lr": aux_lr},
+            ],
+            weight_decay=args["weight_decay"],
+        )
+    else:
+        optimizer_seg = optim.Adam(
+            seg_model.parameters(), lr=args["seg_lr"], weight_decay=args["weight_decay"]
+        )
     seg_lr_schedule_mode = str(args.get("seg_lr_schedule_mode", "batch")).strip().lower()
     if seg_lr_schedule_mode == "epoch":
         seg_t_max = max(1, get_arg_int(args, "seg_lr_t_max", args["EPOCHS"]))
@@ -710,7 +778,8 @@ def train_one_class(training_loader, testing_loader, args, sub_class, class_type
                 clean_x_0=clean_image,
                 anomaly_mask=anomaly_mask,
             )
-            pred_mask = seg_model(build_seg_input(aug_image, pred_x0, args))
+            bridge_feats = unet_model.get_bridge_features() if hasattr(unet_model, "get_bridge_features") else None
+            pred_mask = seg_model(build_seg_input(aug_image, pred_x0, args), bridge_features=bridge_feats)
 
             focal_loss = loss_focal(pred_mask, anomaly_mask)
             smL1_loss = loss_smL1(pred_mask, anomaly_mask)
@@ -719,6 +788,22 @@ def train_one_class(training_loader, testing_loader, args, sub_class, class_type
                 + train_loss_w_focal * focal_loss
                 + train_loss_w_smooth_l1 * smL1_loss
             )
+
+            if ldb_enable:
+                ldb_align_w = get_arg_float(args, "ldb_align_loss_weight", 0.25)
+                if ldb_align_w > 0.0:
+                    maybe_ldb_loss = calc_ldb_align_loss(seg_model, anomaly_mask)
+                    if maybe_ldb_loss is not None:
+                        loss = loss + ldb_align_w * maybe_ldb_loss
+
+            if seg_decoupled_head_enable:
+                img_head_w = get_arg_float(args, "seg_img_head_loss_weight", 0.5)
+                img_logit = seg_model.get_last_image_logit()
+                if img_head_w > 0.0 and img_logit is not None:
+                    img_bce = F.binary_cross_entropy_with_logits(
+                        img_logit.view(-1), anomaly_label.float().view(-1)
+                    )
+                    loss = loss + img_head_w * img_bce
 
             optimizer_ddpm.zero_grad()
             optimizer_seg.zero_grad()
