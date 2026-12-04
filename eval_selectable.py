@@ -694,6 +694,7 @@ def main():
 
         unet_model = build_unet_model(args, device, unet_impl)
         ldb_enable = get_arg_bool(args, "ldb_enable", False)
+        dpr_enable = get_arg_bool(args, "dpr_enable", False)
         seg_decoupled_head_enable = get_arg_bool(args, "seg_decoupled_head_enable", False)
         seg_multiscale_out_enable = get_arg_bool(
             args, "seg_multiscale_out_enable", seg_decoupled_head_enable
@@ -723,6 +724,9 @@ def main():
             ldb_proj_channels=get_arg_int(args, "ldb_proj_channels", 128),
             multiscale_out_enable=seg_multiscale_out_enable,
             decoupled_img_head_enable=seg_decoupled_head_enable,
+            dpr_enable=dpr_enable,
+            dpr_mid_channels=get_arg_int(args, "dpr_mid_channels", 96),
+            dpr_weights_path=str(args.get("dpr_weights_path", "")),
         ).to(device)
 
         unet_model.load_state_dict(checkpoint["unet_model_state_dict"])

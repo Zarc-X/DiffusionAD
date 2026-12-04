@@ -478,7 +478,9 @@ def save_models(
         payload["optimizer_seg_state_dict"] = optimizer_seg.state_dict()
     if scheduler_seg is not None:
         payload["scheduler_seg_state_dict"] = scheduler_seg.state_dict()
-    torch.save(payload, save_path)
+    tmp_path = f"{save_path}.tmp"
+    torch.save(payload, tmp_path)
+    os.replace(tmp_path, save_path)
 
 
 def is_class_completed(args, sub_class, class_type):
@@ -513,6 +515,8 @@ def train_one_class(training_loader, testing_loader, args, sub_class, class_type
         and proxy_mode in {"dual_head", "dual-head", "dualhead"}
     )
     ldb_enable = get_arg_bool(args, "ldb_enable", False)
+    dpr_enable = get_arg_bool(args, "dpr_enable", False)
+    dpr_perc_w = get_arg_float(args, "dpr_perceptual_loss_weight", 0.0)
     cgsc_enable = get_arg_bool(args, "cgsc_enable", False)
     fast_256_enable = get_arg_bool(args, "unet_fast_256_enable", False)
     seg_decoupled_head_enable = get_arg_bool(args, "seg_decoupled_head_enable", False)
@@ -592,16 +596,27 @@ def train_one_class(training_loader, testing_loader, args, sub_class, class_type
         ldb_proj_channels=get_arg_int(args, "ldb_proj_channels", 128),
         multiscale_out_enable=seg_multiscale_out_enable,
         decoupled_img_head_enable=seg_decoupled_head_enable,
+        dpr_enable=dpr_enable,
+        dpr_mid_channels=get_arg_int(args, "dpr_mid_channels", 96),
+        dpr_weights_path=str(args.get("dpr_weights_path", "")),
+        dpr_perceptual_loss_enable=(dpr_enable and dpr_perc_w > 0.0),
     ).to(device)
 
     optimizer_ddpm = optim.Adam(
         unet_model.parameters(), lr=args["diffusion_lr"], weight_decay=args["weight_decay"]
     )
-    if ldb_enable or seg_decoupled_head_enable:
+    trainable_seg_params = [p for p in seg_model.parameters() if p.requires_grad]
+    if ldb_enable or seg_decoupled_head_enable or dpr_enable:
         aux_lr = get_arg_float(args, "seg_aux_lr", args["diffusion_lr"])
         base_params, aux_params = [], []
         for pname, p in seg_model.named_parameters():
-            if pname.startswith("ldb_adapters.") or pname.startswith("image_anomaly_head."):
+            if not p.requires_grad:
+                continue
+            if (
+                pname.startswith("ldb_adapters.")
+                or pname.startswith("image_anomaly_head.")
+                or pname.startswith("dpr_adapters.")
+            ):
                 aux_params.append(p)
             else:
                 base_params.append(p)
@@ -614,7 +629,7 @@ def train_one_class(training_loader, testing_loader, args, sub_class, class_type
         )
     else:
         optimizer_seg = optim.Adam(
-            seg_model.parameters(), lr=args["seg_lr"], weight_decay=args["weight_decay"]
+            trainable_seg_params, lr=args["seg_lr"], weight_decay=args["weight_decay"]
         )
     seg_lr_schedule_mode = str(args.get("seg_lr_schedule_mode", "batch")).strip().lower()
     if seg_lr_schedule_mode == "epoch":
@@ -779,7 +794,12 @@ def train_one_class(training_loader, testing_loader, args, sub_class, class_type
                 anomaly_mask=anomaly_mask,
             )
             bridge_feats = unet_model.get_bridge_features() if hasattr(unet_model, "get_bridge_features") else None
-            pred_mask = seg_model(build_seg_input(aug_image, pred_x0, args), bridge_features=bridge_feats)
+            pred_mask = seg_model(
+                build_seg_input(aug_image, pred_x0, args),
+                bridge_features=bridge_feats,
+                clean_image=clean_image,
+                anomaly_label=anomaly_label,
+            )
 
             focal_loss = loss_focal(pred_mask, anomaly_mask)
             smL1_loss = loss_smL1(pred_mask, anomaly_mask)
@@ -788,6 +808,11 @@ def train_one_class(training_loader, testing_loader, args, sub_class, class_type
                 + train_loss_w_focal * focal_loss
                 + train_loss_w_smooth_l1 * smL1_loss
             )
+
+            if dpr_enable and dpr_perc_w > 0.0:
+                maybe_dpr_perc = seg_model.get_last_dpr_perceptual_loss()
+                if maybe_dpr_perc is not None:
+                    loss = loss + dpr_perc_w * maybe_dpr_perc
 
             if ldb_enable:
                 ldb_align_w = get_arg_float(args, "ldb_align_loss_weight", 0.25)
@@ -878,9 +903,6 @@ def train_one_class(training_loader, testing_loader, args, sub_class, class_type
                     final="best",
                     epoch=epoch + 1,
                     sub_class=sub_class,
-                    optimizer_ddpm=optimizer_ddpm,
-                    optimizer_seg=optimizer_seg,
-                    scheduler_seg=scheduler_seg,
                 )
                 best_image_auroc = temp_image_auroc
                 best_pixel_auroc = temp_pixel_auroc

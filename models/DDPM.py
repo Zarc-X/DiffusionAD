@@ -534,6 +534,34 @@ class GaussianDiffusionModel:
         denom = torch.clamp(one_minus_alpha_bar, min=min_denom)
         return residual / denom
 
+    def _spectral_lowpass_project(
+            self,
+            x: torch.Tensor,
+            normal_t: torch.Tensor,
+            cutoff_low: float = 0.22,
+            cutoff_high: float = 0.08,
+            t_max: float = 300.0,
+    ) -> torch.Tensor:
+        """
+        Frequency-Decoupled Norm-Guided Denoising (FD-NGD) spectral projection operator P_low(x; t).
+        Applies an exact zero-phase isotropic Gaussian filter in 2D Fourier space with a timestep-adaptive
+        normalized frequency cutoff sigma_f(t), emulating the high-frequency anomaly erasure of a noisier
+        diffusion trajectory without running a second UNet forward pass.
+        """
+        b, c, h, w = x.shape
+        fy = torch.fft.fftfreq(h, device=x.device, dtype=torch.float32).view(1, 1, h, 1)
+        fx = torch.fft.rfftfreq(w, device=x.device, dtype=torch.float32).view(1, 1, 1, w // 2 + 1)
+        r2 = fx * fx + fy * fy  # range [0, 0.5]
+
+        t_ratio = (normal_t.float() / max(1.0, float(t_max))).clamp(0.0, 1.5).view(b, 1, 1, 1)
+        sigma_f = float(cutoff_low) - (float(cutoff_low) - float(cutoff_high)) * t_ratio.clamp(0.0, 1.0)
+        sigma_f = sigma_f.clamp(min=0.03, max=0.5)
+
+        spectral_mask = torch.exp(-r2 / (2.0 * sigma_f * sigma_f))
+        x_freq = torch.fft.rfft2(x.float(), dim=(-2, -1))
+        x_low = torch.fft.irfft2(x_freq * spectral_mask, s=(h, w), dim=(-2, -1))
+        return x_low.to(dtype=x.dtype)
+
     def _build_single_path_proxy_variant(
             self,
             model,
@@ -545,12 +573,16 @@ class GaussianDiffusionModel:
             proxy_mix=1.0,
             detach_high=False,
             detach_aux_for_seg=True,
+            freq_cutoff_low=0.22,
+            freq_cutoff_high=0.08,
+            freq_t_max=300.0,
     ):
         """
         Build a proxy for the missing noisier branch in single-path mode.
 
         Modes:
         - self (legacy): reproject from normal branch only.
+        - freq_lowpass / fd_ngd: parameter-free Fourier low-pass manifold projection (FD-NGD).
         - pseudo_noisier: create a pseudo high-t state and project it back.
         - dual_head: single-pass auxiliary structure head predicts anomaly-repaired x_0.
         """
@@ -565,7 +597,23 @@ class GaussianDiffusionModel:
         proxy_state_t = pred_x_t_self
         pred_x_0_proxy = pred_x_0_normal
 
-        if mode in {"dual_head", "dual-head", "dualhead"}:
+        if mode in {"freq_lowpass", "fd_ngd", "fd-ngd", "spectral"}:
+            proxy_mix = float(max(0.0, min(1.0, proxy_mix)))
+            base_x0 = pred_x_0_normal.detach() if detach_high else pred_x_0_normal
+            pred_x_0_low = self._spectral_lowpass_project(
+                base_x0,
+                normal_t,
+                cutoff_low=freq_cutoff_low,
+                cutoff_high=freq_cutoff_high,
+                t_max=freq_t_max,
+            ).clamp(-1, 1)
+            pred_x_t_low = self.sample_q(pred_x_0_low, normal_t, estimate_noise_normal)
+
+            pred_x_t_proxy = (1.0 - proxy_mix) * pred_x_t_self + proxy_mix * pred_x_t_low
+            proxy_state_t = pred_x_t_low
+            pred_x_0_proxy = pred_x_0_low
+
+        elif mode in {"dual_head", "dual-head", "dualhead"}:
             aux_delta_x0 = self._get_model_aux_out(model)
             if aux_delta_x0 is None:
                 raise RuntimeError(
@@ -613,12 +661,21 @@ class GaussianDiffusionModel:
         delta_t = self._get_arg_float(args, "single_path_delta_t", 200)
         proxy_mix = self._get_arg_float(args, "single_path_proxy_mix", 1.0)
         detach_aux_for_seg = self._get_arg_bool(args, "single_path_dual_head_detach_for_seg", True)
+        freq_cutoff_low = self._get_arg_float(args, "fd_ngd_cutoff_low", 0.22)
+        freq_cutoff_high = self._get_arg_float(args, "fd_ngd_cutoff_high", 0.08)
+        freq_t_max = self._get_arg_float(args, "less_t_range", 300.0)
+
         if mode in {"dual_head", "dual-head", "dualhead"}:
             default_dh_mix = 1.0 if proxy_mix <= 0.0 else proxy_mix
             proxy_mix = self._get_arg_float(args, "single_path_dual_head_mix", default_dh_mix)
             detach_high = self._get_arg_bool(args, "single_path_dual_head_detach_normal", False)
+        elif mode in {"freq_lowpass", "fd_ngd", "fd-ngd", "spectral"}:
+            default_fd_mix = 1.0 if proxy_mix <= 0.0 else proxy_mix
+            proxy_mix = self._get_arg_float(args, "fd_ngd_mix", default_fd_mix)
+            detach_high = self._get_arg_bool(args, "fd_ngd_detach_low", False)
         else:
             detach_high = self._get_arg_bool(args, "single_path_proxy_detach_high", False)
+
         return self._build_single_path_proxy_variant(
             model,
             x_normal_t,
@@ -629,6 +686,9 @@ class GaussianDiffusionModel:
             proxy_mix=proxy_mix,
             detach_high=detach_high,
             detach_aux_for_seg=detach_aux_for_seg,
+            freq_cutoff_low=freq_cutoff_low,
+            freq_cutoff_high=freq_cutoff_high,
+            freq_t_max=freq_t_max,
         )
 
     def _apply_consistency_guidance_weight(

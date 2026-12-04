@@ -1,7 +1,9 @@
 
+import os
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+import torchvision.models as tv_models
 
 
 def _parse_dilation_list(value, default=(1, 2)):
@@ -337,6 +339,120 @@ class DecoupledImageAnomalyHead(nn.Module):
         return self.classifier(torch.cat([sem_h, px_stats], dim=1)).squeeze(-1)
 
 
+class FrozenResNet18Extractor(nn.Module):
+    """
+    Frozen ImageNet-pretrained ResNet18 multi-scale perceptual feature extractor (layers 1-3).
+    Kept strictly in eval() mode with persistent=False state_dict exclusion so checkpoint sizes
+    remain untouched and BatchNorm running stats never drift during training.
+    """
+
+    def __init__(self, weights_path: str = ""):
+        super().__init__()
+        backbone = tv_models.resnet18(weights=None)
+        candidates = []
+        if weights_path:
+            candidates.append(weights_path)
+        candidates.append(
+            os.path.expanduser("~/.cache/torch/hub/checkpoints/resnet18-f37072fd.pth")
+        )
+        loaded = False
+        for ck_path in candidates:
+            if ck_path and os.path.exists(ck_path):
+                state = torch.load(ck_path, map_location="cpu", weights_only=True)
+                backbone.load_state_dict(state, strict=True)
+                loaded = True
+                break
+        if not loaded:
+            backbone = tv_models.resnet18(weights=tv_models.ResNet18_Weights.IMAGENET1K_V1)
+
+        self.conv1 = backbone.conv1
+        self.bn1 = backbone.bn1
+        self.relu = backbone.relu
+        self.maxpool = backbone.maxpool
+        self.layer1 = backbone.layer1
+        self.layer2 = backbone.layer2
+        self.layer3 = backbone.layer3
+
+        self.register_buffer(
+            "img_mean",
+            torch.tensor([0.485, 0.456, 0.406], dtype=torch.float32).view(1, 3, 1, 1),
+            persistent=False,
+        )
+        self.register_buffer(
+            "img_std",
+            torch.tensor([0.229, 0.224, 0.225], dtype=torch.float32).view(1, 3, 1, 1),
+            persistent=False,
+        )
+
+        for p in self.parameters():
+            p.requires_grad = False
+        super().train(False)
+
+    def train(self, mode: bool = True):
+        return super().train(False)
+
+    def extract_pair(self, img: torch.Tensor, recon: torch.Tensor, allow_recon_grad: bool = False):
+        img_01 = img.clamp(0.0, 1.0)
+        recon_01 = recon.clamp(0.0, 1.0)
+        b = img_01.shape[0]
+        mean = self.img_mean.to(dtype=img.dtype)
+        std = self.img_std.to(dtype=img.dtype)
+
+        if allow_recon_grad and recon.requires_grad:
+            with torch.no_grad():
+                x_in = (img_01 - mean) / std
+                h_x = self.maxpool(self.relu(self.bn1(self.conv1(x_in))))
+                f1_x = self.layer1(h_x)
+                f2_x = self.layer2(f1_x)
+                f3_x = self.layer3(f2_x)
+
+            r_in = (recon_01 - mean) / std
+            h_r = self.maxpool(self.relu(self.bn1(self.conv1(r_in))))
+            f1_r = self.layer1(h_r)
+            f2_r = self.layer2(f1_r)
+            f3_r = self.layer3(f2_r)
+            return (f1_x, f2_x, f3_x), (f1_r, f2_r, f3_r)
+
+        with torch.no_grad():
+            pair = torch.cat([img_01, recon_01], dim=0)
+            p_in = (pair - mean) / std
+            h_p = self.maxpool(self.relu(self.bn1(self.conv1(p_in))))
+            f1 = self.layer1(h_p)
+            f2 = self.layer2(f1)
+            f3 = self.layer3(f2)
+            return (f1[:b], f2[:b], f3[:b]), (f1[b:], f2[b:], f3[b:])
+
+
+class DPRScaleProjector(nn.Module):
+    """
+    Dual-Domain Perceptual-Reconstruction (DPR) single-scale discrepancy fusion block.
+    """
+
+    def __init__(self, feat_ch: int, seg_ch: int, mid_ch: int = 96):
+        super().__init__()
+        mid_ch = max(32, int(mid_ch))
+        gn_groups = 16 if mid_ch % 16 == 0 else 8
+        self.adapter = nn.Sequential(
+            nn.Conv2d(feat_ch + 1, mid_ch, kernel_size=1, bias=False),
+            nn.GroupNorm(gn_groups, mid_ch),
+            nn.SiLU(inplace=True),
+            nn.Conv2d(mid_ch, mid_ch, kernel_size=3, padding=1, groups=mid_ch, bias=False),
+            nn.GroupNorm(gn_groups, mid_ch),
+            nn.SiLU(inplace=True),
+            _zero_conv(nn.Conv2d(mid_ch, seg_ch, kernel_size=1, bias=True)),
+        )
+
+    def forward(self, f_x: torch.Tensor, f_r: torch.Tensor, target_hw):
+        nx = F.normalize(f_x.detach().float(), dim=1, eps=1e-6)
+        nr = F.normalize(f_r.detach().float(), dim=1, eps=1e-6)
+        cos_dist = (1.0 - (nx * nr).sum(dim=1, keepdim=True)).clamp(0.0, 2.0)
+        abs_diff = (nx - nr).abs()
+        disc = torch.cat([abs_diff, cos_dist], dim=1).to(dtype=f_x.dtype)
+        if disc.shape[-2:] != target_hw:
+            disc = F.interpolate(disc, size=target_hw, mode="bilinear", align_corners=False)
+        return self.adapter(disc), cos_dist
+
+
 class SegmentationSubNetwork(nn.Module):
     def __init__(
         self,
@@ -366,6 +482,10 @@ class SegmentationSubNetwork(nn.Module):
         ldb_proj_channels=128,
         multiscale_out_enable=False,
         decoupled_img_head_enable=False,
+        dpr_enable=False,
+        dpr_mid_channels=96,
+        dpr_weights_path="",
+        dpr_perceptual_loss_enable=False,
     ):
         super(SegmentationSubNetwork, self).__init__()
         self.in_channels = int(in_channels)
@@ -435,6 +555,24 @@ class SegmentationSubNetwork(nn.Module):
             )
         else:
             self.image_anomaly_head = None
+
+        # DPR-Pyramid: Frozen ResNet18 dual-domain perceptual-reconstruction discrepancy pyramid
+        self.dpr_enable = _parse_bool(dpr_enable, default=False)
+        self.dpr_perceptual_loss_enable = _parse_bool(dpr_perceptual_loss_enable, default=False)
+        self._last_dpr_perceptual_loss = None
+        if self.dpr_enable:
+            self._dpr_extractor_holder = [FrozenResNet18Extractor(weights_path=str(dpr_weights_path or ""))]
+            dpr_mid = max(32, int(dpr_mid_channels))
+            self.dpr_adapters = nn.ModuleDict(
+                {
+                    "b3": DPRScaleProjector(64, base_width * 4, mid_ch=dpr_mid),
+                    "b4": DPRScaleProjector(128, base_width * 8, mid_ch=dpr_mid),
+                    "b5": DPRScaleProjector(256, base_width * 8, mid_ch=dpr_mid),
+                }
+            )
+        else:
+            self._dpr_extractor_holder = None
+            self.dpr_adapters = None
 
         # Optional lightweight dual-input fusion before the shared encoder.
         self.lite_pair_channels = None
@@ -530,17 +668,63 @@ class SegmentationSubNetwork(nn.Module):
         )
         return self.lite_fuse(fused)
 
+    def _apply(self, fn):
+        super()._apply(fn)
+        if self._dpr_extractor_holder is not None:
+            self._dpr_extractor_holder[0]._apply(fn)
+        return self
+
+    def get_dpr_extractor(self):
+        return self._dpr_extractor_holder[0] if self._dpr_extractor_holder is not None else None
+
     def get_last_ldb_cos_dists(self):
         return self._last_ldb_cos_dists
 
     def get_last_image_logit(self):
         return self._last_image_logit
 
-    def forward(self, x, bridge_features=None):
+    def get_last_dpr_perceptual_loss(self):
+        return self._last_dpr_perceptual_loss
+
+    def forward(self, x, bridge_features=None, clean_image=None, anomaly_label=None):
+        raw_input = x
         if self.arch_mode == "lite_dual":
             x = self._forward_lite_dual_input(x)
 
         b1, b2, b3, b4, b5, b6 = self.encoder_segment(x)
+
+        self._last_dpr_perceptual_loss = None
+        dpr_ext = self.get_dpr_extractor()
+        if dpr_ext is not None and self.dpr_adapters is not None and raw_input.shape[1] >= 6:
+            if next(dpr_ext.parameters()).device != raw_input.device:
+                dpr_ext.to(raw_input.device)
+            img_rgb = raw_input[:, :3]
+            recon_rgb = raw_input[:, 3:6]
+            want_perc_grad = (
+                self.training
+                and self.dpr_perceptual_loss_enable
+                and (clean_image is not None or anomaly_label is not None)
+                and recon_rgb.requires_grad
+            )
+            (f1_x, f2_x, f3_x), (f1_r, f2_r, f3_r) = dpr_ext.extract_pair(
+                img_rgb, recon_rgb, allow_recon_grad=want_perc_grad
+            )
+            p3, _ = self.dpr_adapters["b3"](f1_x, f1_r, b3.shape[-2:])
+            p4, _ = self.dpr_adapters["b4"](f2_x, f2_r, b4.shape[-2:])
+            p5, _ = self.dpr_adapters["b5"](f3_x, f3_r, b5.shape[-2:])
+            b3 = b3 + p3
+            b4 = b4 + p4
+            b5 = b5 + p5
+
+            if want_perc_grad and anomaly_label is not None:
+                normal_mask = (anomaly_label.view(-1) == 0)
+                if normal_mask.any():
+                    perc_terms = []
+                    for fx_s, fr_s in ((f1_x, f1_r), (f2_x, f2_r), (f3_x, f3_r)):
+                        nx_n = F.normalize(fx_s[normal_mask].detach().float(), dim=1, eps=1e-6)
+                        nr_n = F.normalize(fr_s[normal_mask].float(), dim=1, eps=1e-6)
+                        perc_terms.append((1.0 - (nx_n * nr_n).sum(dim=1)).mean())
+                    self._last_dpr_perceptual_loss = torch.stack(perc_terms, dim=0).mean()
 
         self._last_ldb_cos_dists = []
         if self.ldb_adapters is not None and bridge_features is not None:
