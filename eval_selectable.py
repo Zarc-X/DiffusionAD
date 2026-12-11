@@ -1,6 +1,8 @@
 import argparse
 import json
 import os
+import random
+import time
 from collections import defaultdict
 from pathlib import Path
 
@@ -10,7 +12,7 @@ import numpy as np
 import pandas as pd
 import torch
 from scipy.ndimage import gaussian_filter
-from sklearn.metrics import average_precision_score, roc_auc_score
+from sklearn.metrics import auc, average_precision_score, precision_recall_curve, roc_auc_score
 from skimage.measure import label, regionprops
 from torch.utils.data import DataLoader
 from tqdm import tqdm
@@ -164,6 +166,27 @@ def safe_ap(y_true, y_score):
     return round(average_precision_score(y_true, y_score), 3) * 100
 
 
+def safe_best_f1(y_true, y_score):
+    if len(np.unique(y_true)) < 2:
+        return float("nan")
+    precision, recall, _ = precision_recall_curve(y_true, y_score)
+    denom = precision + recall
+    f1 = np.zeros_like(denom, dtype=np.float64)
+    valid = denom > 0
+    f1[valid] = (2.0 * precision[valid] * recall[valid]) / denom[valid]
+    if f1.size == 0:
+        return float("nan")
+    return round(float(f1[int(np.argmax(f1))]), 3) * 100
+
+
+def set_eval_seed(seed: int):
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+
+
 def min_max_norm(image):
     a_min = image.min()
     a_max = image.max()
@@ -197,35 +220,36 @@ def pixel_pro(mask, pred):
     max_th = pred.max()
     min_th = pred.min()
     delta = (max_th - min_th) / max_step
+    threds = np.array([max_th - step * delta for step in range(max_step)], dtype=pred.dtype)
 
-    pros_mean = []
-    fprs = []
-    binary_score_maps = np.zeros_like(pred, dtype=np.bool_)
+    region_sorted_preds = []
+    region_areas = []
+    for i in range(len(mask)):
+        if not mask[i].any():
+            continue
+        label_map = label(mask[i], connectivity=2)
+        for prop in regionprops(label_map):
+            x_min, y_min, x_max, y_max = prop.bbox
+            reg_scores = pred[i, x_min:x_max, y_min:y_max][prop.filled_image]
+            region_sorted_preds.append(np.sort(reg_scores))
+            region_areas.append(float(prop.area))
 
-    for step in range(max_step):
-        thred = max_th - step * delta
-        binary_score_maps[pred <= thred] = 0
-        binary_score_maps[pred > thred] = 1
+    if len(region_sorted_preds) == 0:
+        return float("nan")
 
-        pro = []
-        for i in range(len(binary_score_maps)):
-            label_map = label(mask[i], connectivity=2)
-            props = regionprops(label_map)
-            for prop in props:
-                x_min, y_min, x_max, y_max = prop.bbox
-                cropped_pred_label = binary_score_maps[i][x_min:x_max, y_min:y_max]
-                cropped_mask = prop.filled_image
-                intersection = np.logical_and(cropped_pred_label, cropped_mask).astype(np.float32).sum()
-                pro.append(intersection / prop.area)
+    neg_sorted = np.sort(pred[~mask])
+    denom = float(len(neg_sorted))
+    if denom == 0.0:
+        return float("nan")
 
-        gt_masks_neg = ~mask
-        denom = gt_masks_neg.sum()
-        fpr = 0.0 if denom == 0 else np.logical_and(gt_masks_neg, binary_score_maps).sum() / denom
-        fprs.append(fpr)
-        pros_mean.append(np.array(pro).mean() if len(pro) > 0 else 0.0)
+    neg_gt_counts = len(neg_sorted) - np.searchsorted(neg_sorted, threds, side="right")
+    fprs = neg_gt_counts / denom
 
-    fprs = np.array(fprs)
-    pros_mean = np.array(pros_mean)
+    pro_sum = np.zeros(max_step, dtype=np.float64)
+    for reg_sorted, area in zip(region_sorted_preds, region_areas):
+        gt_counts = len(reg_sorted) - np.searchsorted(reg_sorted, threds, side="right")
+        pro_sum += gt_counts.astype(np.float32) / area
+    pros_mean = pro_sum / len(region_sorted_preds)
 
     idx = fprs <= expect_fpr
     fprs_selected = fprs[idx]
@@ -234,7 +258,7 @@ def pixel_pro(mask, pred):
         return float("nan")
 
     fprs_selected = min_max_norm(fprs_selected)
-    return np.trapz(pros_mean_selected, fprs_selected)
+    return auc(fprs_selected, pros_mean_selected)
 
 
 def parse_classes(args, class_set):
@@ -432,6 +456,7 @@ def evaluate_one_class(
     device,
     output_tag,
     heatmap_sigma,
+    save_vis=True,
 ):
     normal_t = args["eval_normal_t"]
     noiser_t = args["eval_noisier_t"]
@@ -443,7 +468,8 @@ def evaluate_one_class(
         sub_class,
         f"visualization_{normal_t}_{noiser_t}_{args['condition_w']}condition_{checkpoint_type}ck_{output_tag}",
     )
-    os.makedirs(vis_dir, exist_ok=True)
+    if save_vis:
+        os.makedirs(vis_dir, exist_ok=True)
 
     in_channels = args["channels"]
     betas = get_beta_schedule(args["T"], args["beta_schedule"])
@@ -462,156 +488,178 @@ def evaluate_one_class(
     total_pixel_pred = np.array([])
     gt_matrix_pixel = []
     pred_matrix_pixel = []
+    total_infer_time = 0.0
+    total_images = 0
 
     unet_model.eval()
     seg_model.eval()
 
-    tbar = tqdm(test_loader, desc=f"{sub_class} eval", leave=False)
-    for sample in tbar:
-        image = sample["image"].to(device)
-        target = sample["has_anomaly"].to(device)
-        gt_mask = sample["mask"].to(device)
-        image_path = sample["file_name"]
+    with torch.no_grad():
+        tbar = tqdm(test_loader, desc=f"{sub_class} eval", leave=False)
+        for sample in tbar:
+            image = sample["image"].to(device)
+            target = sample["has_anomaly"].to(device)
+            gt_mask = sample["mask"].to(device)
+            image_path = sample["file_name"]
 
-        normal_t_tensor = torch.tensor([normal_t], device=image.device).repeat(image.shape[0])
-        noiser_t_tensor = torch.tensor([noiser_t], device=image.device).repeat(image.shape[0])
+            normal_t_tensor = torch.tensor([normal_t], device=image.device).repeat(image.shape[0])
+            noiser_t_tensor = torch.tensor([noiser_t], device=image.device).repeat(image.shape[0])
 
-        (
-            _loss,
-            pred_x_0_condition,
-            pred_x_0_normal,
-            pred_x_0_noisier,
-            x_normal_t,
-            x_noiser_t,
-            pred_x_t_noisier,
-        ) = ddpm_sample.norm_guided_one_step_denoising_eval(
-            unet_model, image, normal_t_tensor, noiser_t_tensor, args
-        )
+            if device.type == "cuda":
+                torch.cuda.synchronize()
+            infer_start = time.perf_counter()
 
-        bridge_feats = unet_model.get_bridge_features() if hasattr(unet_model, "get_bridge_features") else None
-        pred_mask = seg_model(build_seg_input(image, pred_x_0_condition, args), bridge_features=bridge_feats)
-        out_mask = pred_mask
+            (
+                _loss,
+                pred_x_0_condition,
+                pred_x_0_normal,
+                pred_x_0_noisier,
+                x_normal_t,
+                x_noiser_t,
+                pred_x_t_noisier,
+            ) = ddpm_sample.norm_guided_one_step_denoising_eval(
+                unet_model, image, normal_t_tensor, noiser_t_tensor, args
+            )
 
-        gt_matrix_pixel.extend(gt_mask[0].detach().cpu().numpy().astype(int))
-        pred_matrix_pixel.extend(out_mask[0].detach().cpu().numpy())
+            bridge_feats = unet_model.get_bridge_features() if hasattr(unet_model, "get_bridge_features") else None
+            pred_mask = seg_model(build_seg_input(image, pred_x_0_condition, args), bridge_features=bridge_feats)
+            out_mask = pred_mask
 
-        topk_out_mask = torch.flatten(out_mask[0], start_dim=1)
-        topk_out_mask = torch.topk(topk_out_mask, 50, dim=1, largest=True)[0]
-        top50_score = torch.mean(topk_out_mask)
-        img_logit = seg_model.get_last_image_logit() if hasattr(seg_model, "get_last_image_logit") else None
-        if img_logit is not None:
-            score_alpha = get_arg_float(args, "seg_img_score_alpha", 0.5)
-            head_prob = torch.sigmoid(img_logit[0]).view_as(top50_score)
-            image_score = (1.0 - score_alpha) * top50_score + score_alpha * head_prob
-        else:
-            image_score = top50_score
+            if device.type == "cuda":
+                torch.cuda.synchronize()
+            total_infer_time += time.perf_counter() - infer_start
+            total_images += int(image.shape[0])
 
-        total_image_pred = np.append(total_image_pred, image_score.detach().cpu().numpy())
-        total_image_gt = np.append(total_image_gt, target[0].detach().cpu().numpy())
+            gt_matrix_pixel.extend(gt_mask[0].detach().cpu().numpy().astype(int))
+            pred_matrix_pixel.extend(out_mask[0].detach().cpu().numpy())
 
-        flatten_pred_mask = out_mask[0].flatten().detach().cpu().numpy()
-        flatten_gt_mask = gt_mask[0].flatten().detach().cpu().numpy().astype(int)
-        total_pixel_gt = np.append(total_pixel_gt, flatten_gt_mask)
-        total_pixel_pred = np.append(total_pixel_pred, flatten_pred_mask)
+            topk_out_mask = torch.flatten(out_mask[0], start_dim=1)
+            topk_out_mask = torch.topk(topk_out_mask, 50, dim=1, largest=True)[0]
+            top50_score = torch.mean(topk_out_mask)
+            img_logit = seg_model.get_last_image_logit() if hasattr(seg_model, "get_last_image_logit") else None
+            if img_logit is not None:
+                score_alpha = get_arg_float(args, "seg_img_score_alpha", 0.5)
+                head_prob = torch.sigmoid(img_logit[0]).view_as(top50_score)
+                image_score = (1.0 - score_alpha) * top50_score + score_alpha * head_prob
+            else:
+                image_score = top50_score
 
-        x_noiser_t_img = image_transform(x_noiser_t.detach().cpu().numpy()[0])
-        x_normal_t_img = image_transform(x_normal_t.detach().cpu().numpy()[0])
-        pred_x_t_noisier_img = image_transform(pred_x_t_noisier.detach().cpu().numpy()[0])
-        raw_image = image_transform(image.detach().cpu().numpy()[0])
+            total_image_pred = np.append(total_image_pred, image_score.detach().cpu().numpy())
+            total_image_gt = np.append(total_image_gt, target[0].detach().cpu().numpy())
 
-        ano_map_gray = gaussian_filter(out_mask[0, 0, :, :].detach().cpu().numpy(), sigma=heatmap_sigma)
-        ano_map_gray = min_max_norm(ano_map_gray)
-        heatmap_bgr = cvt2heatmap(ano_map_gray * 255.0)
+            flatten_pred_mask = out_mask[0].flatten().detach().cpu().numpy()
+            flatten_gt_mask = gt_mask[0].flatten().detach().cpu().numpy().astype(int)
+            total_pixel_gt = np.append(total_pixel_gt, flatten_gt_mask)
+            total_pixel_pred = np.append(total_pixel_pred, flatten_pred_mask)
 
-        image_rgb = np.uint8(np.transpose(raw_image, (1, 2, 0)))
-        overlay_rgb = show_cam_on_image(image_rgb[..., ::-1], heatmap_bgr)[..., ::-1]
-        heatmap_rgb = heatmap_bgr[..., ::-1]
+            if not save_vis:
+                continue
 
-        recon_condition = image_transform(pred_x_0_condition.detach().cpu().numpy()[0])
-        recon_normal_t = image_transform(pred_x_0_normal.detach().cpu().numpy()[0])
-        recon_noisier_t = image_transform(pred_x_0_noisier.detach().cpu().numpy()[0])
+            x_noiser_t_img = image_transform(x_noiser_t.detach().cpu().numpy()[0])
+            x_normal_t_img = image_transform(x_normal_t.detach().cpu().numpy()[0])
+            pred_x_t_noisier_img = image_transform(pred_x_t_noisier.detach().cpu().numpy()[0])
+            raw_image = image_transform(image.detach().cpu().numpy()[0])
 
-        if isinstance(image_path, (list, tuple)):
-            image_path_str = str(image_path[0])
-        else:
-            image_path_str = str(image_path)
+            ano_map_gray = gaussian_filter(out_mask[0, 0, :, :].detach().cpu().numpy(), sigma=heatmap_sigma)
+            ano_map_gray = min_max_norm(ano_map_gray)
+            heatmap_bgr = cvt2heatmap(ano_map_gray * 255.0)
 
-        parts = Path(image_path_str).parts
-        merged_name = "_".join(parts[-4:]) if len(parts) >= 4 else Path(image_path_str).name
-        stem = Path(merged_name).stem
+            image_rgb = np.uint8(np.transpose(raw_image, (1, 2, 0)))
+            overlay_rgb = show_cam_on_image(image_rgb[..., ::-1], heatmap_bgr)[..., ::-1]
+            heatmap_rgb = heatmap_bgr[..., ::-1]
 
-        panel_path = os.path.join(vis_dir, f"{stem}_panel.png")
-        input_path = os.path.join(vis_dir, f"{stem}_input.png")
-        gt_path = os.path.join(vis_dir, f"{stem}_gt.png")
-        heatmap_path = os.path.join(vis_dir, f"{stem}_heatmap.png")
-        overlay_path = os.path.join(vis_dir, f"{stem}_overlay.png")
+            recon_condition = image_transform(pred_x_0_condition.detach().cpu().numpy()[0])
+            recon_normal_t = image_transform(pred_x_0_normal.detach().cpu().numpy()[0])
+            recon_noisier_t = image_transform(pred_x_0_noisier.detach().cpu().numpy()[0])
 
-        cv2.imwrite(input_path, cv2.cvtColor(image_rgb, cv2.COLOR_RGB2BGR))
-        cv2.imwrite(gt_path, (gt_mask[0][0] * 255.0).detach().cpu().numpy().astype(np.uint8))
-        cv2.imwrite(heatmap_path, cv2.cvtColor(heatmap_rgb, cv2.COLOR_RGB2BGR))
-        cv2.imwrite(overlay_path, cv2.cvtColor(overlay_rgb, cv2.COLOR_RGB2BGR))
+            if isinstance(image_path, (list, tuple)):
+                image_path_str = str(image_path[0])
+            else:
+                image_path_str = str(image_path)
 
-        fig, axes = plt.subplots(2, 5)
-        fig.suptitle(f"image score: {float(image_score.detach().cpu().numpy()):.6f}")
+            parts = Path(image_path_str).parts
+            merged_name = "_".join(parts[-4:]) if len(parts) >= 4 else Path(image_path_str).name
+            stem = Path(merged_name).stem
 
-        axes[0][0].imshow(image_rgb)
-        axes[0][0].set_title("Input")
-        axes[0][0].axis("off")
+            panel_path = os.path.join(vis_dir, f"{stem}_panel.png")
+            input_path = os.path.join(vis_dir, f"{stem}_input.png")
+            gt_path = os.path.join(vis_dir, f"{stem}_gt.png")
+            heatmap_path = os.path.join(vis_dir, f"{stem}_heatmap.png")
+            overlay_path = os.path.join(vis_dir, f"{stem}_overlay.png")
 
-        axes[0][1].imshow((gt_mask[0][0] * 255.0).detach().cpu().numpy().astype(np.uint8), cmap="gray")
-        axes[0][1].set_title("GT")
-        axes[0][1].axis("off")
+            cv2.imwrite(input_path, cv2.cvtColor(image_rgb, cv2.COLOR_RGB2BGR))
+            cv2.imwrite(gt_path, (gt_mask[0][0] * 255.0).detach().cpu().numpy().astype(np.uint8))
+            cv2.imwrite(heatmap_path, cv2.cvtColor(heatmap_rgb, cv2.COLOR_RGB2BGR))
+            cv2.imwrite(overlay_path, cv2.cvtColor(overlay_rgb, cv2.COLOR_RGB2BGR))
 
-        axes[0][2].imshow(x_normal_t_img.transpose(1, 2, 0).astype(np.uint8))
-        axes[0][2].set_title("x_normal_t")
-        axes[0][2].axis("off")
+            fig, axes = plt.subplots(2, 5)
+            fig.suptitle(f"image score: {float(image_score.detach().cpu().numpy()):.6f}")
 
-        axes[0][3].imshow(x_noiser_t_img.transpose(1, 2, 0).astype(np.uint8))
-        axes[0][3].set_title("x_noiser_t")
-        axes[0][3].axis("off")
+            axes[0][0].imshow(image_rgb)
+            axes[0][0].set_title("Input")
+            axes[0][0].axis("off")
 
-        axes[0][4].imshow(pred_x_t_noisier_img.transpose(1, 2, 0).astype(np.uint8))
-        axes[0][4].set_title("pred_x_t_noisier")
-        axes[0][4].axis("off")
+            axes[0][1].imshow((gt_mask[0][0] * 255.0).detach().cpu().numpy().astype(np.uint8), cmap="gray")
+            axes[0][1].set_title("GT")
+            axes[0][1].axis("off")
 
-        axes[1][0].imshow(overlay_rgb)
-        axes[1][0].set_title("heatmap")
-        axes[1][0].axis("off")
+            axes[0][2].imshow(x_normal_t_img.transpose(1, 2, 0).astype(np.uint8))
+            axes[0][2].set_title("x_normal_t")
+            axes[0][2].axis("off")
 
-        axes[1][1].imshow((out_mask[0][0] * 255.0).detach().cpu().numpy().astype(np.uint8), cmap="gray")
-        axes[1][1].set_title("out_mask")
-        axes[1][1].axis("off")
+            axes[0][3].imshow(x_noiser_t_img.transpose(1, 2, 0).astype(np.uint8))
+            axes[0][3].set_title("x_noiser_t")
+            axes[0][3].axis("off")
 
-        axes[1][2].imshow(recon_normal_t.transpose(1, 2, 0).astype(np.uint8))
-        axes[1][2].set_title("recon_normal")
-        axes[1][2].axis("off")
+            axes[0][4].imshow(pred_x_t_noisier_img.transpose(1, 2, 0).astype(np.uint8))
+            axes[0][4].set_title("pred_x_t_noisier")
+            axes[0][4].axis("off")
 
-        axes[1][3].imshow(recon_noisier_t.transpose(1, 2, 0).astype(np.uint8))
-        axes[1][3].set_title("recon_noisier")
-        axes[1][3].axis("off")
+            axes[1][0].imshow(overlay_rgb)
+            axes[1][0].set_title("heatmap")
+            axes[1][0].axis("off")
 
-        axes[1][4].imshow(recon_condition.transpose(1, 2, 0).astype(np.uint8))
-        axes[1][4].set_title("recon_con")
-        axes[1][4].axis("off")
+            axes[1][1].imshow((out_mask[0][0] * 255.0).detach().cpu().numpy().astype(np.uint8), cmap="gray")
+            axes[1][1].set_title("out_mask")
+            axes[1][1].axis("off")
 
-        fig.set_size_inches(15, 6)
-        fig.tight_layout()
-        fig.savefig(panel_path)
-        plt.close(fig)
+            axes[1][2].imshow(recon_normal_t.transpose(1, 2, 0).astype(np.uint8))
+            axes[1][2].set_title("recon_normal")
+            axes[1][2].axis("off")
+
+            axes[1][3].imshow(recon_noisier_t.transpose(1, 2, 0).astype(np.uint8))
+            axes[1][3].set_title("recon_noisier")
+            axes[1][3].axis("off")
+
+            axes[1][4].imshow(recon_condition.transpose(1, 2, 0).astype(np.uint8))
+            axes[1][4].set_title("recon_con")
+            axes[1][4].axis("off")
+
+            fig.set_size_inches(15, 6)
+            fig.tight_layout()
+            fig.savefig(panel_path)
+            plt.close(fig)
 
     auroc_image = safe_auroc(total_image_gt, total_image_pred)
     auroc_pixel = safe_auroc(total_pixel_gt, total_pixel_pred)
+    ap_image = safe_ap(total_image_gt, total_image_pred)
     ap_pixel = safe_ap(total_pixel_gt, total_pixel_pred)
+    f1_image = safe_best_f1(total_image_gt, total_image_pred)
+    f1_pixel = safe_best_f1(total_pixel_gt, total_pixel_pred)
+    eval_fps = (total_images / total_infer_time) if total_infer_time > 0 else float("nan")
+    eval_ms = ((total_infer_time / total_images) * 1000.0) if total_images > 0 else float("nan")
 
     try:
-        aupro_pixel = round(pixel_pro(gt_matrix_pixel, pred_matrix_pixel), 3) * 100
-    except Exception:
+        aupro_pixel = round(float(pixel_pro(gt_matrix_pixel, pred_matrix_pixel)), 3) * 100
+    except Exception as exc:
+        print(f"[{sub_class}] Warning: pixel_pro failed: {exc}")
         aupro_pixel = float("nan")
 
-    print(f"[{sub_class}] Image AUROC: {auroc_image}")
-    print(f"[{sub_class}] Pixel AUROC: {auroc_pixel}")
-    print(f"[{sub_class}] Pixel AP: {ap_pixel}")
-    print(f"[{sub_class}] Pixel AUPRO: {aupro_pixel}")
+    print(
+        f"[{sub_class:12s}] ImgAUC={auroc_image:5.1f} | PxAUC={auroc_pixel:5.1f} | "
+        f"PxPRO={aupro_pixel:5.1f} | PxAP={ap_pixel:5.1f} | ImgAP={ap_image:5.1f} | "
+        f"PxF1={f1_pixel:5.1f} | FPS={eval_fps:5.2f}"
+    )
 
     return {
         "classname": sub_class,
@@ -620,6 +668,11 @@ def evaluate_one_class(
         "Pixel-AUROC": auroc_pixel,
         "Pixel-AUPRO": aupro_pixel,
         "Pixel-AP": ap_pixel,
+        "Image-AP": ap_image,
+        "Image-F1": f1_image,
+        "Pixel-F1": f1_pixel,
+        "Eval-FPS": eval_fps,
+        "Eval-ms-per-img": eval_ms,
         "checkpoint_type": checkpoint_type,
     }
 
@@ -636,8 +689,14 @@ def main():
         help="UNet implementation selection",
     )
     parser.add_argument("--num-workers", type=int, default=4, help="Num workers for evaluation dataloader")
-    parser.add_argument("--output-tag", default="eval_selectable", help="Suffix tag for visualization folder naming")
+    parser.add_argument("--seed", type=int, default=42, help="Random seed for deterministic one-step evaluation")
+    parser.add_argument("--output-tag", default="eval_selectable", help="Suffix tag for visualization/summary naming")
     parser.add_argument("--heatmap-sigma", type=float, default=4.0, help="Gaussian sigma for anomaly map smoothing")
+    parser.add_argument(
+        "--no-vis",
+        action="store_true",
+        help="Skip saving per-image visualization PNGs (recommended for fast PRO/metrics evaluation)",
+    )
     parser.add_argument(
         "--skip-missing",
         action="store_true",
@@ -676,6 +735,7 @@ def main():
     summary_rows = []
 
     for sub_class in classes:
+        set_eval_seed(cli_args.seed)
         try:
             checkpoint = load_checkpoint(args, device, sub_class, cli_args.checkpoint_type)
         except FileNotFoundError as e:
@@ -743,6 +803,7 @@ def main():
             device=device,
             output_tag=cli_args.output_tag,
             heatmap_sigma=cli_args.heatmap_sigma,
+            save_vis=not cli_args.no_vis,
         )
         row["n_epoch"] = checkpoint.get("n_epoch", "")
         summary_rows.append(row)
@@ -760,7 +821,33 @@ def main():
     )
     os.makedirs(os.path.dirname(summary_out), exist_ok=True)
     summary_df.to_csv(summary_out, index=False)
+
+    num_cols = [
+        c
+        for c in [
+            "Image-AUROC",
+            "Pixel-AUROC",
+            "Pixel-AUPRO",
+            "Pixel-AP",
+            "Image-AP",
+            "Image-F1",
+            "Pixel-F1",
+            "Eval-FPS",
+            "Eval-ms-per-img",
+        ]
+        if c in summary_df.columns
+    ]
+    mean_vals = summary_df[num_cols].mean(numeric_only=True)
+    print("\n" + "=" * 96)
+    print(f"Overall Mean ({len(summary_df)} classes) [{args['arg_num']}]:")
+    print(
+        f"  Image-AUROC={mean_vals['Image-AUROC']:.2f} | Pixel-AUROC={mean_vals['Pixel-AUROC']:.2f} | "
+        f"Pixel-AUPRO={mean_vals['Pixel-AUPRO']:.2f} | Pixel-AP={mean_vals['Pixel-AP']:.2f} | "
+        f"Image-AP={mean_vals['Image-AP']:.2f} | Pixel-F1={mean_vals['Pixel-F1']:.2f} | "
+        f"FPS={mean_vals['Eval-FPS']:.2f} ({mean_vals['Eval-ms-per-img']:.2f} ms/img)"
+    )
     print("Summary saved to:", summary_out)
+    print("=" * 96)
 
 
 if __name__ == "__main__":
