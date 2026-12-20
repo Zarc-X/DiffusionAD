@@ -1,4 +1,5 @@
 import argparse
+import contextlib
 import csv
 import os
 import json
@@ -8,6 +9,7 @@ import time
 import tempfile
 from collections import defaultdict
 
+import cv2
 import numpy as np
 import pandas as pd
 import torch
@@ -487,18 +489,181 @@ def is_class_completed(args, sub_class, class_type):
     model_dir = f'{args["output_path"]}/model/diff-params-ARGS={args["arg_num"]}/{sub_class}'
     last_ckpt = os.path.join(model_dir, "params-last.pt")
     best_ckpt = os.path.join(model_dir, "params-best.pt")
+    done_flag = os.path.join(model_dir, ".completed")
+    need_last = get_arg_bool(args, "save_last_checkpoint", True)
     out_csv = (
         f'{args["output_path"]}/metrics/ARGS={args["arg_num"]}/'
         f'{args["eval_normal_t"]}_{args["eval_noisier_t"]}t_{args["condition_w"]}_'
         f'{class_type}_image_pixel_auroc_train_mamba.csv'
     )
-    if not (os.path.exists(last_ckpt) and os.path.exists(best_ckpt) and os.path.exists(out_csv)):
+    has_ckpt = os.path.exists(done_flag) or (
+        os.path.exists(best_ckpt) and ((not need_last) or os.path.exists(last_ckpt))
+    )
+    if not (has_ckpt and os.path.exists(out_csv)):
         return False
     try:
         df = pd.read_csv(out_csv)
         return sub_class in set(df["classname"].astype(str).tolist())
     except Exception:
         return False
+
+
+@contextlib.contextmanager
+def _preserve_all_rng_states():
+    py_state = random.getstate()
+    np_state = np.random.get_state()
+    cpu_state = torch.get_rng_state()
+    cuda_states = torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None
+    try:
+        yield
+    finally:
+        random.setstate(py_state)
+        np.random.set_state(np_state)
+        torch.set_rng_state(cpu_state)
+        if cuda_states is not None:
+            torch.cuda.set_rng_state_all(cuda_states)
+
+
+def calibrate_cf_ngd_table(unet_model, ddpm_sample, train_dataset, args, epoch: int, device: torch.device):
+    """
+    Periodically fits the closed-form radial spectral gain table h_b*(t) across anchor timesteps
+    using paired same-(t, eps) reconstructions (N, A) on normal training images without touching test data
+    or perturbing global training RNG states.
+    """
+    raw_model = unet_model.module if hasattr(unet_model, "module") else unet_model
+    if not getattr(raw_model, "cf_ngd_enable", False):
+        return
+
+    lam = get_arg_float(args, "cf_ngd_lambda", 15.0)
+    max_fit = max(16, get_arg_int(args, "cf_ngd_fit_samples", 96))
+    batch_sz = max(4, min(16, get_arg_int(args, "Batch_Size", 8) * 2))
+    ema_alpha = get_arg_float(args, "cf_ngd_table_ema", 0.5)
+
+    all_paths = sorted(list(train_dataset.image_paths))
+    h, w = train_dataset.resize_shape[0], train_dataset.resize_shape[1]
+    n_dtd = len(train_dataset.anomaly_source_paths)
+
+    with _preserve_all_rng_states(), torch.no_grad():
+        cal_seed = get_arg_int(args, "seed", 42) + 1009 * (epoch + 1)
+        random.seed(cal_seed)
+        np.random.seed(cal_seed % (2**31 - 1))
+        torch.manual_seed(cal_seed)
+        if torch.cuda.is_available():
+            torch.cuda.manual_seed_all(cal_seed)
+
+        if len(all_paths) > max_fit:
+            chosen_paths = random.sample(all_paths, max_fit)
+        else:
+            chosen_paths = all_paths
+
+        pairs_n, pairs_a = [], []
+        for img_path in chosen_paths:
+            bgr = cv2.imread(img_path)
+            if bgr is None:
+                continue
+            rgb_u8 = cv2.resize(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB), dsize=(w, h))
+            if hasattr(train_dataset, "get_foreground_mvtec"):
+                thr_path = train_dataset.get_foreground_mvtec(img_path)
+            else:
+                thr_path = train_dataset.get_foreground(img_path)
+            thr = cv2.imread(thr_path, 0)
+            thr_f = (
+                np.ones((h, w), dtype=np.float32)
+                if thr is None
+                else cv2.resize(thr, dsize=(w, h)).astype(np.float32) / 255.0
+            )
+            img_f = rgb_u8.astype(np.float32) / 255.0
+
+            got_anom = False
+            for _ in range(12):
+                anom_p = train_dataset.anomaly_source_paths[random.randrange(n_dtd)]
+                aug_f, msk_f, has_a = train_dataset.perlin_synthetic(img_f, thr_f, anom_p, rgb_u8, thr_path)
+                if float(has_a[0]) > 0.5 and float(msk_f.sum()) >= 16.0:
+                    pairs_n.append(np.transpose(img_f, (2, 0, 1)).astype(np.float32))
+                    pairs_a.append(np.transpose(np.clip(aug_f, 0.0, 1.0), (2, 0, 1)).astype(np.float32))
+                    got_anom = True
+                    break
+            if not got_anom:
+                # Fallback local contrast patch inside foreground so every pair is non-trivial
+                aug_fb = np.clip(cv2.GaussianBlur(img_f, (9, 9), 2.0) + 0.18, 0.0, 1.0).astype(np.float32)
+                cy, cx = h // 2, w // 2
+                m_fb = np.zeros((h, w, 1), dtype=np.float32)
+                m_fb[max(0, cy - 16) : min(h, cy + 16), max(0, cx - 16) : min(w, cx + 16)] = 1.0
+                aug_fb = img_f * (1.0 - m_fb) + aug_fb * m_fb
+                pairs_n.append(np.transpose(img_f, (2, 0, 1)).astype(np.float32))
+                pairs_a.append(np.transpose(aug_fb, (2, 0, 1)).astype(np.float32))
+
+        if len(pairs_n) == 0:
+            return
+
+        was_training = unet_model.training
+        unet_model.eval()
+
+        anchor_ts = raw_model.cf_anchor_ts
+        n_anc, n_bnd = raw_model.cf_gain_table.shape
+        n_rad = n_bnd - 1
+        fw = w // 2 + 1
+
+        fy = torch.fft.fftfreq(h, device=device, dtype=torch.float32).view(h, 1).expand(h, fw)
+        fx = torch.fft.rfftfreq(w, device=device, dtype=torch.float32).view(1, fw).expand(h, fw)
+        r = torch.sqrt(fx * fx + fy * fy)
+        r_max = (0.5 ** 0.5) + 1e-8
+        rad_idx = torch.clamp((r / r_max * n_rad).long() + 1, min=1, max=n_rad)
+        rad_idx[0, 0] = 0
+        b_idx = rad_idx.reshape(-1)
+
+        parseval_w = torch.full((h, fw), 2.0, device=device, dtype=torch.float64)
+        parseval_w[:, 0] = 1.0
+        if w % 2 == 0:
+            parseval_w[:, -1] = 1.0
+
+        new_table = torch.ones((n_anc, n_bnd), device=device, dtype=torch.float32)
+        for a_i in range(n_anc):
+            t_val = int(round(float(anchor_ts[a_i].item())))
+            s_un = torch.zeros((h, fw), device=device, dtype=torch.float64)
+            s_uu = torch.zeros((h, fw), device=device, dtype=torch.float64)
+            s_dd = torch.zeros((h, fw), device=device, dtype=torch.float64)
+
+            for st in range(0, len(pairs_n), batch_sz):
+                n_b = torch.from_numpy(np.stack(pairs_n[st : st + batch_sz], axis=0)).to(device)
+                a_b = torch.from_numpy(np.stack(pairs_a[st : st + batch_sz], axis=0)).to(device)
+                bsz = n_b.shape[0]
+                t_vec = torch.full((bsz,), t_val, device=device, dtype=torch.long)
+
+                eps = torch.randn_like(n_b)
+                xt_n = ddpm_sample.sample_q(n_b, t_vec, eps)
+                xt_a = ddpm_sample.sample_q(a_b, t_vec, eps)
+                eps_cat = unet_model(torch.cat([xt_n, xt_a], dim=0), torch.cat([t_vec, t_vec], dim=0))
+                eps_n, eps_a = eps_cat[:bsz], eps_cat[bsz:]
+
+                u_n = ddpm_sample.predict_x_0_from_eps(xt_n, t_vec, eps_n).clamp(-1.0, 1.0)
+                u_a = ddpm_sample.predict_x_0_from_eps(xt_a, t_vec, eps_a).clamp(-1.0, 1.0)
+
+                U_n = torch.fft.rfft2(u_n.float(), dim=(-2, -1))
+                U_a = torch.fft.rfft2(u_a.float(), dim=(-2, -1))
+                N_f = torch.fft.rfft2(n_b.float(), dim=(-2, -1))
+                D_f = U_a - U_n
+
+                s_un += (U_n.real * N_f.real + U_n.imag * N_f.imag).to(torch.float64).sum(dim=(0, 1))
+                s_uu += (U_n.real.square() + U_n.imag.square()).to(torch.float64).sum(dim=(0, 1))
+                s_dd += (D_f.real.square() + D_f.imag.square()).to(torch.float64).sum(dim=(0, 1))
+
+            num_b = torch.zeros(n_bnd, device=device, dtype=torch.float64)
+            den_b = torch.zeros(n_bnd, device=device, dtype=torch.float64)
+            num_b.scatter_add_(0, b_idx, (parseval_w * s_un).reshape(-1))
+            den_b.scatter_add_(0, b_idx, (parseval_w * (s_uu + float(lam) * s_dd)).reshape(-1))
+            h_b = (num_b / torch.clamp(den_b, min=1e-12)).clamp(0.0, 1.0)
+            h_b[0] = 1.0
+            new_table[a_i] = h_b.to(dtype=torch.float32)
+
+        if int(raw_model.cf_table_ready.item()) == 0:
+            raw_model.cf_gain_table.copy_(new_table)
+            raw_model.cf_table_ready.fill_(1)
+        else:
+            raw_model.cf_gain_table.lerp_(new_table, float(ema_alpha))
+
+        if was_training:
+            unet_model.train()
 
 
 def train_one_class(training_loader, testing_loader, args, sub_class, class_type, device, allow_resume=True):
@@ -510,19 +675,29 @@ def train_one_class(training_loader, testing_loader, args, sub_class, class_type
 
     in_channels = args["channels"]
     proxy_mode = str(args.get("single_path_proxy_mode", "self")).strip().lower()
+    cf_ngd_enable = get_arg_bool(args, "diffusion_single_path", False) and (
+        proxy_mode in {"cf_ngd", "cf-ngd", "closed_form_spectral"}
+    )
+    cf_warmup_epochs = max(0, get_arg_int(args, "cf_ngd_warmup_epochs", 30))
+    cf_update_interval = max(1, get_arg_int(args, "cf_ngd_update_interval", 20))
     dual_head_enable = get_arg_bool(args, "single_path_dual_head_enable", False) or (
         get_arg_bool(args, "diffusion_single_path", False)
         and proxy_mode in {"dual_head", "dual-head", "dualhead"}
     )
     ldb_enable = get_arg_bool(args, "ldb_enable", False)
     dpr_enable = get_arg_bool(args, "dpr_enable", False)
+    dpr_jump_enable = get_arg_bool(args, "dpr_jump_enable", True)
     dpr_perc_w = get_arg_float(args, "dpr_perceptual_loss_weight", 0.0)
+    dpr_norm_diff_enable = get_arg_bool(args, "dpr_norm_diff_enable", False)
+    dpr_calib_enable = get_arg_bool(args, "dpr_calib_enable", False)
+    seg_detach_recon = get_arg_bool(args, "seg_detach_recon", False)
     cgsc_enable = get_arg_bool(args, "cgsc_enable", False)
     fast_256_enable = get_arg_bool(args, "unet_fast_256_enable", False)
     seg_decoupled_head_enable = get_arg_bool(args, "seg_decoupled_head_enable", False)
     seg_multiscale_out_enable = get_arg_bool(
         args, "seg_multiscale_out_enable", seg_decoupled_head_enable
     )
+    seg_multiscale_use_router = get_arg_bool(args, "seg_multiscale_use_router", True)
 
     unet_model = UNetModelMamba(
         img_size=args["img_size"][0],
@@ -559,6 +734,9 @@ def train_one_class(training_loader, testing_loader, args, sub_class, class_type
         cgsc_max_suppress=get_arg_float(args, "cgsc_max_suppress", 0.85),
         fast_256_enable=fast_256_enable,
         fast_256_kernel=get_arg_int(args, "unet_fast_256_kernel", 5),
+        cf_ngd_enable=cf_ngd_enable,
+        cf_num_anchors=get_arg_int(args, "cf_ngd_num_anchors", 4),
+        cf_num_bands=get_arg_int(args, "cf_ngd_num_bands", 65),
     ).to(device)
 
     betas = get_beta_schedule(args["T"], args["beta_schedule"])
@@ -595,11 +773,18 @@ def train_one_class(training_loader, testing_loader, args, sub_class, class_type
         ldb_dec_channels=unet_model.bridge_dec_channels,
         ldb_proj_channels=get_arg_int(args, "ldb_proj_channels", 128),
         multiscale_out_enable=seg_multiscale_out_enable,
+        multiscale_use_router=seg_multiscale_use_router,
+        multiscale_router_mode=str(args.get("seg_multiscale_router_mode", "global")),
         decoupled_img_head_enable=seg_decoupled_head_enable,
         dpr_enable=dpr_enable,
+        dpr_jump_enable=dpr_jump_enable,
         dpr_mid_channels=get_arg_int(args, "dpr_mid_channels", 96),
         dpr_weights_path=str(args.get("dpr_weights_path", "")),
         dpr_perceptual_loss_enable=(dpr_enable and dpr_perc_w > 0.0),
+        dpr_mag_loss_weight=get_arg_float(args, "dpr_mag_loss_weight", 0.0),
+        dpr_norm_diff_enable=dpr_norm_diff_enable,
+        dpr_calib_enable=dpr_calib_enable,
+        dpr_calib_mode=str(args.get("dpr_calib_mode", "zscore")),
     ).to(device)
 
     optimizer_ddpm = optim.Adam(
@@ -620,13 +805,10 @@ def train_one_class(training_loader, testing_loader, args, sub_class, class_type
                 aux_params.append(p)
             else:
                 base_params.append(p)
-        optimizer_seg = optim.Adam(
-            [
-                {"params": base_params, "lr": args["seg_lr"]},
-                {"params": aux_params, "lr": aux_lr},
-            ],
-            weight_decay=args["weight_decay"],
-        )
+        param_groups = [{"params": base_params, "lr": args["seg_lr"]}]
+        if len(aux_params) > 0:
+            param_groups.append({"params": aux_params, "lr": aux_lr})
+        optimizer_seg = optim.Adam(param_groups, weight_decay=args["weight_decay"])
     else:
         optimizer_seg = optim.Adam(
             trainable_seg_params, lr=args["seg_lr"], weight_decay=args["weight_decay"]
@@ -774,6 +956,19 @@ def train_one_class(training_loader, testing_loader, args, sub_class, class_type
 
     for epoch in range(start_epoch, args["EPOCHS"]):
         last_epoch_ran = epoch + 1
+        if (
+            cf_ngd_enable
+            and epoch >= cf_warmup_epochs
+            and ((epoch - cf_warmup_epochs) % cf_update_interval == 0)
+        ):
+            t_cal0 = time.perf_counter()
+            calibrate_cf_ngd_table(
+                unet_model, ddpm_sample, training_loader.dataset, args, epoch=epoch, device=device
+            )
+            print(
+                f"[{sub_class}] Epoch {epoch}: updated CF-NGD radial gain table in {time.perf_counter() - t_cal0:.2f}s"
+            )
+
         unet_model.train()
         seg_model.train()
         train_loss = 0.0
@@ -785,20 +980,29 @@ def train_one_class(training_loader, testing_loader, args, sub_class, class_type
             anomaly_mask = sample["anomaly_mask"].to(device)
             anomaly_label = sample["has_anomaly"].to(device).squeeze()
 
-            noise_loss, pred_x0, _normal_t, _x_normal_t, _x_noiser_t = ddpm_sample.norm_guided_one_step_denoising(
-                unet_model,
-                aug_image,
-                anomaly_label,
-                args,
-                clean_x_0=clean_image,
-                anomaly_mask=anomaly_mask,
+            has_normal_in_batch = bool((anomaly_label.view(-1) == 0).any())
+            unet_grad_ctx = (
+                torch.no_grad()
+                if (seg_detach_recon and not has_normal_in_batch)
+                else contextlib.nullcontext()
             )
+            with unet_grad_ctx:
+                noise_loss, pred_x0, _normal_t, _x_normal_t, _x_noiser_t = ddpm_sample.norm_guided_one_step_denoising(
+                    unet_model,
+                    aug_image,
+                    anomaly_label,
+                    args,
+                    clean_x_0=clean_image,
+                    anomaly_mask=anomaly_mask,
+                )
             bridge_feats = unet_model.get_bridge_features() if hasattr(unet_model, "get_bridge_features") else None
+            seg_recon_in = pred_x0.detach() if seg_detach_recon else pred_x0
             pred_mask = seg_model(
-                build_seg_input(aug_image, pred_x0, args),
+                build_seg_input(aug_image, seg_recon_in, args),
                 bridge_features=bridge_feats,
                 clean_image=clean_image,
                 anomaly_label=anomaly_label,
+                recon_for_perc=(pred_x0 if seg_detach_recon else None),
             )
 
             focal_loss = loss_focal(pred_mask, anomaly_mask)
@@ -838,7 +1042,20 @@ def train_one_class(training_loader, testing_loader, args, sub_class, class_type
             if seg_lr_schedule_mode != "epoch":
                 scheduler_seg.step()
 
-            train_loss += loss.item()
+            train_loss += float(loss.item())
+            del (
+                noise_loss,
+                pred_x0,
+                _normal_t,
+                _x_normal_t,
+                _x_noiser_t,
+                bridge_feats,
+                seg_recon_in,
+                pred_mask,
+                focal_loss,
+                smL1_loss,
+                loss,
+            )
             tbar.set_postfix(loss=f"{train_loss:.3f}")
 
         if seg_lr_schedule_mode == "epoch":
@@ -947,7 +1164,8 @@ def train_one_class(training_loader, testing_loader, args, sub_class, class_type
                 early_stopped = True
                 break
 
-    save_models(unet_model, seg_model, args=args, final="last", epoch=last_epoch_ran, sub_class=sub_class)
+    if get_arg_bool(args, "save_last_checkpoint", True):
+        save_models(unet_model, seg_model, args=args, final="last", epoch=last_epoch_ran, sub_class=sub_class)
     if os.path.exists(resume_ckpt_path):
         try:
             os.remove(resume_ckpt_path)

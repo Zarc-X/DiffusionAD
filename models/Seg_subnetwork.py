@@ -248,11 +248,13 @@ class MultiScalePyramidOutHead(nn.Module):
     """
     Idea 3 (Part A): Sample-adaptive multi-receptive-field pixel output head.
     Combines 1x1 (hairline cracks), 3x3 (local edges), DW-5x5 (speckle smoothing),
-    and dilated DW-5x5 (RF=9x9 blotchy/structural anomalies) via global context routing.
+    and dilated DW-5x5 (RF=9x9 blotchy/structural anomalies) via global context routing
+    (or fixed 1/4 equal weights when use_router=False for router ablation).
     """
 
-    def __init__(self, in_channels: int, out_channels: int = 1):
+    def __init__(self, in_channels: int, out_channels: int = 1, use_router: bool = True):
         super().__init__()
+        self.use_router = bool(use_router)
         self.b_1x1 = nn.Conv2d(in_channels, out_channels, kernel_size=1)
         self.b_3x3 = nn.Conv2d(in_channels, out_channels, kernel_size=3, padding=1)
         self.b_dw5 = nn.Sequential(
@@ -267,26 +269,82 @@ class MultiScalePyramidOutHead(nn.Module):
             nn.SiLU(inplace=True),
             nn.Conv2d(in_channels, out_channels, kernel_size=1),
         )
-        hidden = max(16, in_channels // 2)
-        self.router = nn.Sequential(
-            nn.AdaptiveAvgPool2d(1),
-            nn.Conv2d(in_channels, hidden, kernel_size=1),
-            nn.SiLU(inplace=True),
-            _zero_conv(nn.Conv2d(hidden, 4, kernel_size=1)),
-        )
+        if self.use_router:
+            hidden = max(16, in_channels // 2)
+            self.router = nn.Sequential(
+                nn.AdaptiveAvgPool2d(1),
+                nn.Conv2d(in_channels, hidden, kernel_size=1),
+                nn.SiLU(inplace=True),
+                _zero_conv(nn.Conv2d(hidden, 4, kernel_size=1)),
+            )
+        else:
+            self.router = None
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         l1 = self.b_1x1(x)
         l2 = self.b_3x3(x)
         l3 = self.b_dw5(x)
         l4 = self.b_dil5(x)
-        weights = torch.softmax(self.router(x), dim=1)
-        logits = (
-            weights[:, 0:1] * l1
-            + weights[:, 1:2] * l2
-            + weights[:, 2:3] * l3
-            + weights[:, 3:4] * l4
+        if self.router is not None:
+            weights = torch.softmax(self.router(x), dim=1)
+            logits = (
+                weights[:, 0:1] * l1
+                + weights[:, 1:2] * l2
+                + weights[:, 2:3] * l3
+                + weights[:, 3:4] * l4
+            )
+        else:
+            logits = 0.25 * (l1 + l2 + l3 + l4)
+        return torch.sigmoid(logits)
+
+
+class SpatialAnchoredMRFAHead(nn.Module):
+    """
+    Route B: 3x3-Anchored Pixel-Wise Spatial Multi-Receptive-Field Output Head.
+    Starts mathematically identical to the crisp Legacy 3x3 head at step 0 (preserving 1-2 px
+    hairline defects such as pcb1/screw), and learns pixel-wise local+global gates in [-1, 1]
+    over 1x1, DW-5x5, and dilated DW-5x5 (RF=9x9) branches so fine boundaries and large
+    structural/blotchy anomalies are routed spatially within the same image.
+    """
+
+    def __init__(self, in_channels: int, out_channels: int = 1):
+        super().__init__()
+        self.b_anchor_3x3 = nn.Conv2d(in_channels, out_channels, kernel_size=3, padding=1)
+        self.b_1x1 = nn.Conv2d(in_channels, out_channels, kernel_size=1)
+        self.b_dw5 = nn.Sequential(
+            nn.Conv2d(in_channels, in_channels, kernel_size=5, padding=2, groups=in_channels, bias=False),
+            nn.BatchNorm2d(in_channels),
+            nn.SiLU(inplace=True),
+            nn.Conv2d(in_channels, out_channels, kernel_size=1),
         )
+        self.b_dil5 = nn.Sequential(
+            nn.Conv2d(in_channels, in_channels, kernel_size=5, padding=4, dilation=2, groups=in_channels, bias=False),
+            nn.BatchNorm2d(in_channels),
+            nn.SiLU(inplace=True),
+            nn.Conv2d(in_channels, out_channels, kernel_size=1),
+        )
+        hidden = max(16, in_channels // 2)
+        gn_groups = 8 if hidden % 8 == 0 else 4
+        self.local_ctx = nn.Sequential(
+            nn.Conv2d(in_channels, in_channels, kernel_size=3, padding=1, groups=in_channels, bias=False),
+            nn.GroupNorm(8 if in_channels % 8 == 0 else 4, in_channels),
+            nn.SiLU(inplace=True),
+            nn.Conv2d(in_channels, hidden, kernel_size=1, bias=False),
+            nn.GroupNorm(gn_groups, hidden),
+        )
+        self.global_ctx = nn.Sequential(
+            nn.AdaptiveAvgPool2d(1),
+            nn.Conv2d(in_channels, hidden, kernel_size=1, bias=True),
+        )
+        self.gate_out = _zero_conv(nn.Conv2d(hidden, 3, kernel_size=1, bias=True))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        l_anc = self.b_anchor_3x3(x)
+        l_1 = self.b_1x1(x)
+        l_5 = self.b_dw5(x)
+        l_9 = self.b_dil5(x)
+        gates = torch.tanh(self.gate_out(F.silu(self.local_ctx(x) + self.global_ctx(x))))
+        logits = l_anc + gates[:, 0:1] * l_1 + gates[:, 1:2] * l_5 + gates[:, 2:3] * l_9
         return torch.sigmoid(logits)
 
 
@@ -426,14 +484,45 @@ class FrozenResNet18Extractor(nn.Module):
 class DPRScaleProjector(nn.Module):
     """
     Dual-Domain Perceptual-Reconstruction (DPR) single-scale discrepancy fusion block.
+    Supports optional magnitude discrepancy channels (norm_diff_enable) and normal-only
+    fluctuation calibration (`calib_mode='zscore'` or unclipped `'append_excess'`).
     """
 
-    def __init__(self, feat_ch: int, seg_ch: int, mid_ch: int = 96):
+    def __init__(
+        self,
+        feat_ch: int,
+        seg_ch: int,
+        mid_ch: int = 96,
+        norm_diff_enable: bool = False,
+        calib_enable: bool = False,
+        calib_mode: str = "zscore",
+        calib_momentum: float = 0.02,
+    ):
         super().__init__()
+        self.norm_diff_enable = bool(norm_diff_enable)
+        self.calib_enable = bool(calib_enable)
+        self.calib_mode = str(calib_mode or "zscore").strip().lower()
+        self.calib_momentum = float(calib_momentum)
+
+        base_disc_ch = int(feat_ch) + (3 if self.norm_diff_enable else 1)
+        if self.calib_enable and self.calib_mode == "append_excess":
+            excess_ch = 2 if self.norm_diff_enable else 1
+            disc_ch = base_disc_ch + excess_ch
+            self.register_buffer("calib_summary_mean", torch.zeros(1, excess_ch, 1, 1, dtype=torch.float32))
+            self.register_buffer("calib_summary_std", torch.ones(1, excess_ch, 1, 1, dtype=torch.float32))
+            self.register_buffer("calib_steps", torch.tensor(0, dtype=torch.int64))
+        elif self.calib_enable:
+            disc_ch = base_disc_ch
+            self.register_buffer("calib_mean", torch.zeros(1, disc_ch, 1, 1, dtype=torch.float32))
+            self.register_buffer("calib_std", torch.ones(1, disc_ch, 1, 1, dtype=torch.float32))
+            self.register_buffer("calib_steps", torch.tensor(0, dtype=torch.int64))
+        else:
+            disc_ch = base_disc_ch
+
         mid_ch = max(32, int(mid_ch))
         gn_groups = 16 if mid_ch % 16 == 0 else 8
         self.adapter = nn.Sequential(
-            nn.Conv2d(feat_ch + 1, mid_ch, kernel_size=1, bias=False),
+            nn.Conv2d(disc_ch, mid_ch, kernel_size=1, bias=False),
             nn.GroupNorm(gn_groups, mid_ch),
             nn.SiLU(inplace=True),
             nn.Conv2d(mid_ch, mid_ch, kernel_size=3, padding=1, groups=mid_ch, bias=False),
@@ -442,12 +531,68 @@ class DPRScaleProjector(nn.Module):
             _zero_conv(nn.Conv2d(mid_ch, seg_ch, kernel_size=1, bias=True)),
         )
 
-    def forward(self, f_x: torch.Tensor, f_r: torch.Tensor, target_hw):
-        nx = F.normalize(f_x.detach().float(), dim=1, eps=1e-6)
-        nr = F.normalize(f_r.detach().float(), dim=1, eps=1e-6)
+    def forward(self, f_x: torch.Tensor, f_r: torch.Tensor, target_hw, normal_mask=None):
+        fx_det = f_x.detach().float()
+        fr_det = f_r.detach().float()
+        nx = F.normalize(fx_det, dim=1, eps=1e-6)
+        nr = F.normalize(fr_det, dim=1, eps=1e-6)
         cos_dist = (1.0 - (nx * nr).sum(dim=1, keepdim=True)).clamp(0.0, 2.0)
         abs_diff = (nx - nr).abs()
-        disc = torch.cat([abs_diff, cos_dist], dim=1).to(dtype=f_x.dtype)
+        parts = [abs_diff, cos_dist]
+
+        log_mag_diff = None
+        if self.norm_diff_enable:
+            norm_x = fx_det.norm(p=2, dim=1, keepdim=True)
+            norm_r = fr_det.norm(p=2, dim=1, keepdim=True)
+            log_mag_diff = (torch.log(norm_x + 1e-5) - torch.log(norm_r + 1e-5)).abs()
+            rel_mag_diff = (norm_x - norm_r) / (norm_x + norm_r + 1e-5)
+            parts.extend([log_mag_diff, rel_mag_diff])
+
+        if self.calib_enable and self.calib_mode == "append_excess":
+            summary_src = (
+                torch.cat([cos_dist, log_mag_diff], dim=1)
+                if log_mag_diff is not None
+                else cos_dist
+            )
+            if self.training and normal_mask is not None and bool(normal_mask.any()):
+                with torch.no_grad():
+                    norm_s = summary_src[normal_mask]
+                    b_mean = norm_s.mean(dim=(0, 2, 3), keepdim=True)
+                    b_std = norm_s.std(dim=(0, 2, 3), unbiased=False, keepdim=True).clamp(min=0.015)
+                    if int(self.calib_steps.item()) == 0:
+                        self.calib_summary_mean.copy_(b_mean)
+                        self.calib_summary_std.copy_(b_std)
+                    else:
+                        self.calib_summary_mean.lerp_(b_mean, self.calib_momentum)
+                        self.calib_summary_std.lerp_(b_std, self.calib_momentum)
+                    self.calib_steps.add_(1)
+            if int(self.calib_steps.item()) > 0:
+                z_pos = F.relu((summary_src - self.calib_summary_mean) / (self.calib_summary_std + 0.015))
+                excess_feat = torch.log1p(z_pos)
+            else:
+                excess_feat = torch.zeros_like(summary_src)
+            parts.append(excess_feat)
+            disc_f = torch.cat(parts, dim=1)
+        elif self.calib_enable:
+            disc_f = torch.cat(parts, dim=1)
+            if self.training and normal_mask is not None and bool(normal_mask.any()):
+                with torch.no_grad():
+                    norm_disc = disc_f[normal_mask]
+                    b_mean = norm_disc.mean(dim=(0, 2, 3), keepdim=True)
+                    b_std = norm_disc.std(dim=(0, 2, 3), unbiased=False, keepdim=True).clamp(min=1e-3)
+                    if int(self.calib_steps.item()) == 0:
+                        self.calib_mean.copy_(b_mean)
+                        self.calib_std.copy_(b_std)
+                    else:
+                        self.calib_mean.lerp_(b_mean, self.calib_momentum)
+                        self.calib_std.lerp_(b_std, self.calib_momentum)
+                    self.calib_steps.add_(1)
+            if int(self.calib_steps.item()) > 0:
+                disc_f = ((disc_f - self.calib_mean) / (self.calib_std + 1e-3)).clamp(-6.0, 10.0)
+        else:
+            disc_f = torch.cat(parts, dim=1)
+
+        disc = disc_f.to(dtype=f_x.dtype)
         if disc.shape[-2:] != target_hw:
             disc = F.interpolate(disc, size=target_hw, mode="bilinear", align_corners=False)
         return self.adapter(disc), cos_dist
@@ -481,11 +626,18 @@ class SegmentationSubNetwork(nn.Module):
         ldb_dec_channels=None,
         ldb_proj_channels=128,
         multiscale_out_enable=False,
+        multiscale_use_router=True,
+        multiscale_router_mode="global",
         decoupled_img_head_enable=False,
         dpr_enable=False,
+        dpr_jump_enable=True,
         dpr_mid_channels=96,
         dpr_weights_path="",
         dpr_perceptual_loss_enable=False,
+        dpr_mag_loss_weight=0.0,
+        dpr_norm_diff_enable=False,
+        dpr_calib_enable=False,
+        dpr_calib_mode="zscore",
     ):
         super(SegmentationSubNetwork, self).__init__()
         self.in_channels = int(in_channels)
@@ -525,6 +677,8 @@ class SegmentationSubNetwork(nn.Module):
                 base_width,
                 out_channels=out_channels,
                 multiscale_out_enable=_parse_bool(multiscale_out_enable, default=False),
+                multiscale_use_router=_parse_bool(multiscale_use_router, default=True),
+                multiscale_router_mode=str(multiscale_router_mode or "global"),
             )
         self.out_features = out_features
 
@@ -558,20 +712,32 @@ class SegmentationSubNetwork(nn.Module):
 
         # DPR-Pyramid: Frozen ResNet18 dual-domain perceptual-reconstruction discrepancy pyramid
         self.dpr_enable = _parse_bool(dpr_enable, default=False)
+        self.dpr_jump_enable = _parse_bool(dpr_jump_enable, default=True)
         self.dpr_perceptual_loss_enable = _parse_bool(dpr_perceptual_loss_enable, default=False)
+        try:
+            self.dpr_mag_loss_ratio = max(0.0, float(dpr_mag_loss_weight))
+        except Exception:
+            self.dpr_mag_loss_ratio = 0.0
         self._last_dpr_perceptual_loss = None
-        if self.dpr_enable:
+        need_dpr_extractor = self.dpr_enable and (self.dpr_jump_enable or self.dpr_perceptual_loss_enable)
+        if need_dpr_extractor:
             self._dpr_extractor_holder = [FrozenResNet18Extractor(weights_path=str(dpr_weights_path or ""))]
+        else:
+            self._dpr_extractor_holder = None
+
+        if self.dpr_enable and self.dpr_jump_enable:
             dpr_mid = max(32, int(dpr_mid_channels))
+            nd_flag = _parse_bool(dpr_norm_diff_enable, default=False)
+            cb_flag = _parse_bool(dpr_calib_enable, default=False)
+            cb_mode = str(dpr_calib_mode or "zscore").strip().lower()
             self.dpr_adapters = nn.ModuleDict(
                 {
-                    "b3": DPRScaleProjector(64, base_width * 4, mid_ch=dpr_mid),
-                    "b4": DPRScaleProjector(128, base_width * 8, mid_ch=dpr_mid),
-                    "b5": DPRScaleProjector(256, base_width * 8, mid_ch=dpr_mid),
+                    "b3": DPRScaleProjector(64, base_width * 4, mid_ch=dpr_mid, norm_diff_enable=nd_flag, calib_enable=cb_flag, calib_mode=cb_mode),
+                    "b4": DPRScaleProjector(128, base_width * 8, mid_ch=dpr_mid, norm_diff_enable=nd_flag, calib_enable=cb_flag, calib_mode=cb_mode),
+                    "b5": DPRScaleProjector(256, base_width * 8, mid_ch=dpr_mid, norm_diff_enable=nd_flag, calib_enable=cb_flag, calib_mode=cb_mode),
                 }
             )
         else:
-            self._dpr_extractor_holder = None
             self.dpr_adapters = None
 
         # Optional lightweight dual-input fusion before the shared encoder.
@@ -686,7 +852,7 @@ class SegmentationSubNetwork(nn.Module):
     def get_last_dpr_perceptual_loss(self):
         return self._last_dpr_perceptual_loss
 
-    def forward(self, x, bridge_features=None, clean_image=None, anomaly_label=None):
+    def forward(self, x, bridge_features=None, clean_image=None, anomaly_label=None, recon_for_perc=None):
         raw_input = x
         if self.arch_mode == "lite_dual":
             x = self._forward_lite_dual_input(x)
@@ -695,36 +861,71 @@ class SegmentationSubNetwork(nn.Module):
 
         self._last_dpr_perceptual_loss = None
         dpr_ext = self.get_dpr_extractor()
-        if dpr_ext is not None and self.dpr_adapters is not None and raw_input.shape[1] >= 6:
+        normal_mask = (anomaly_label.view(-1) == 0) if anomaly_label is not None else None
+        if dpr_ext is not None and raw_input.shape[1] >= 6:
             if next(dpr_ext.parameters()).device != raw_input.device:
                 dpr_ext.to(raw_input.device)
             img_rgb = raw_input[:, :3]
             recon_rgb = raw_input[:, 3:6]
+            perc_recon_src = recon_for_perc if recon_for_perc is not None else recon_rgb
             want_perc_grad = (
                 self.training
                 and self.dpr_perceptual_loss_enable
-                and (clean_image is not None or anomaly_label is not None)
-                and recon_rgb.requires_grad
+                and normal_mask is not None
+                and bool(normal_mask.any())
+                and perc_recon_src.requires_grad
             )
-            (f1_x, f2_x, f3_x), (f1_r, f2_r, f3_r) = dpr_ext.extract_pair(
-                img_rgb, recon_rgb, allow_recon_grad=want_perc_grad
-            )
-            p3, _ = self.dpr_adapters["b3"](f1_x, f1_r, b3.shape[-2:])
-            p4, _ = self.dpr_adapters["b4"](f2_x, f2_r, b4.shape[-2:])
-            p5, _ = self.dpr_adapters["b5"](f3_x, f3_r, b5.shape[-2:])
-            b3 = b3 + p3
-            b4 = b4 + p4
-            b5 = b5 + p5
 
-            if want_perc_grad and anomaly_label is not None:
-                normal_mask = (anomaly_label.view(-1) == 0)
-                if normal_mask.any():
+            if self.dpr_adapters is not None:
+                if recon_for_perc is not None and want_perc_grad:
+                    # RGB seg input was detached: run detached pair for DPR skip adapters, and grad pair only on y==0
+                    (f1_x, f2_x, f3_x), (f1_r, f2_r, f3_r) = dpr_ext.extract_pair(
+                        img_rgb, recon_rgb, allow_recon_grad=False
+                    )
+                else:
+                    (f1_x, f2_x, f3_x), (f1_r, f2_r, f3_r) = dpr_ext.extract_pair(
+                        img_rgb, recon_rgb, allow_recon_grad=want_perc_grad
+                    )
+                p3, _ = self.dpr_adapters["b3"](f1_x, f1_r, b3.shape[-2:], normal_mask=normal_mask)
+                p4, _ = self.dpr_adapters["b4"](f2_x, f2_r, b4.shape[-2:], normal_mask=normal_mask)
+                p5, _ = self.dpr_adapters["b5"](f3_x, f3_r, b5.shape[-2:], normal_mask=normal_mask)
+                b3 = b3 + p3
+                b4 = b4 + p4
+                b5 = b5 + p5
+
+                if want_perc_grad:
+                    if recon_for_perc is not None:
+                        (nf1_x, nf2_x, nf3_x), (nf1_r, nf2_r, nf3_r) = dpr_ext.extract_pair(
+                            img_rgb[normal_mask], perc_recon_src[normal_mask], allow_recon_grad=True
+                        )
+                    else:
+                        nf1_x, nf2_x, nf3_x = f1_x[normal_mask], f2_x[normal_mask], f3_x[normal_mask]
+                        nf1_r, nf2_r, nf3_r = f1_r[normal_mask], f2_r[normal_mask], f3_r[normal_mask]
                     perc_terms = []
-                    for fx_s, fr_s in ((f1_x, f1_r), (f2_x, f2_r), (f3_x, f3_r)):
-                        nx_n = F.normalize(fx_s[normal_mask].detach().float(), dim=1, eps=1e-6)
-                        nr_n = F.normalize(fr_s[normal_mask].float(), dim=1, eps=1e-6)
-                        perc_terms.append((1.0 - (nx_n * nr_n).sum(dim=1)).mean())
+                    for fx_s, fr_s in ((nf1_x, nf1_r), (nf2_x, nf2_r), (nf3_x, nf3_r)):
+                        fxs_f = fx_s.detach().float()
+                        frs_f = fr_s.float()
+                        nx_n = F.normalize(fxs_f, dim=1, eps=1e-6)
+                        nr_n = F.normalize(frs_f, dim=1, eps=1e-6)
+                        term = (1.0 - (nx_n * nr_n).sum(dim=1)).mean()
+                        if self.dpr_mag_loss_ratio > 0.0:
+                            lx = torch.log(fxs_f.norm(p=2, dim=1) + 1e-5)
+                            lr = torch.log(frs_f.norm(p=2, dim=1) + 1e-5)
+                            term = term + self.dpr_mag_loss_ratio * F.smooth_l1_loss(lr, lx)
+                        perc_terms.append(term)
                     self._last_dpr_perceptual_loss = torch.stack(perc_terms, dim=0).mean()
+
+            elif want_perc_grad:
+                # L_perc-only ablation (dpr_jump_enable=False): zero ResNet cost during eval, normal-only during train
+                (nf1_x, nf2_x, nf3_x), (nf1_r, nf2_r, nf3_r) = dpr_ext.extract_pair(
+                    img_rgb[normal_mask], perc_recon_src[normal_mask], allow_recon_grad=True
+                )
+                perc_terms = []
+                for fx_s, fr_s in ((nf1_x, nf1_r), (nf2_x, nf2_r), (nf3_x, nf3_r)):
+                    nx_n = F.normalize(fx_s.detach().float(), dim=1, eps=1e-6)
+                    nr_n = F.normalize(fr_s.float(), dim=1, eps=1e-6)
+                    perc_terms.append((1.0 - (nx_n * nr_n).sum(dim=1)).mean())
+                self._last_dpr_perceptual_loss = torch.stack(perc_terms, dim=0).mean()
 
         self._last_ldb_cos_dists = []
         if self.ldb_adapters is not None and bridge_features is not None:
@@ -936,7 +1137,14 @@ class DecoderSegmentationUNet3Plus(nn.Module):
         return out
 
 class DecoderSegmentation(nn.Module):
-    def __init__(self, base_width, out_channels=1, multiscale_out_enable=False):
+    def __init__(
+        self,
+        base_width,
+        out_channels=1,
+        multiscale_out_enable=False,
+        multiscale_use_router=True,
+        multiscale_router_mode="global",
+    ):
         super(DecoderSegmentation, self).__init__()
 
         self.up_b = nn.Sequential(nn.Upsample(scale_factor=2, mode='bilinear', align_corners=True),
@@ -1010,7 +1218,13 @@ class DecoderSegmentation(nn.Module):
 
 
         if multiscale_out_enable:
-            self.fin_out = MultiScalePyramidOutHead(base_width, out_channels=out_channels)
+            rmode = str(multiscale_router_mode or "global").strip().lower()
+            if rmode in {"spatial_anchor", "spatial", "anchored"}:
+                self.fin_out = SpatialAnchoredMRFAHead(base_width, out_channels=out_channels)
+            else:
+                self.fin_out = MultiScalePyramidOutHead(
+                    base_width, out_channels=out_channels, use_router=multiscale_use_router
+                )
         else:
             self.fin_out = nn.Sequential(
                 nn.Conv2d(base_width, out_channels, kernel_size=3, padding=1),

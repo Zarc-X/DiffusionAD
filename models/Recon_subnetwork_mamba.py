@@ -269,6 +269,9 @@ class UNetModelMamba(nn.Module):
         cgsc_max_suppress=0.85,
         fast_256_enable=False,
         fast_256_kernel=5,
+        cf_ngd_enable=False,
+        cf_num_anchors=4,
+        cf_num_bands=65,
     ):
         super().__init__()
         self.dtype = torch.float32
@@ -513,6 +516,17 @@ class UNetModelMamba(nn.Module):
             )
         else:
             self.aux_struct_head = None
+
+        self.cf_ngd_enable = bool(cf_ngd_enable)
+        if self.cf_ngd_enable:
+            n_anc = max(1, int(cf_num_anchors))
+            n_bnd = max(2, int(cf_num_bands))
+            default_ts = torch.linspace(60.0, 260.0, steps=n_anc, dtype=torch.float32)
+            if n_anc == 4:
+                default_ts = torch.tensor([60.0, 140.0, 200.0, 260.0], dtype=torch.float32)
+            self.register_buffer("cf_anchor_ts", default_ts)
+            self.register_buffer("cf_gain_table", torch.ones((n_anc, n_bnd), dtype=torch.float32))
+            self.register_buffer("cf_table_ready", torch.tensor(0, dtype=torch.int64))
 
     def get_bridge_features(self):
         return self._last_bridge_features

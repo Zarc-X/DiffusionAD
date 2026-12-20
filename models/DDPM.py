@@ -562,6 +562,84 @@ class GaussianDiffusionModel:
         x_low = torch.fft.irfft2(x_freq * spectral_mask, s=(h, w), dim=(-2, -1))
         return x_low.to(dtype=x.dtype)
 
+    def _closed_form_spectral_project(
+            self,
+            model,
+            x: torch.Tensor,
+            normal_t: torch.Tensor,
+            args=None,
+            proxy_mix: float = 1.0,
+            cutoff_low: float = 0.22,
+            cutoff_high: float = 0.08,
+            t_max: float = 300.0,
+    ) -> torch.Tensor:
+        """
+        Closed-Form Fidelity-Leakage Spectral Guidance (CF-NGD).
+        Uses the paired same-noise optimal radial band gain table h_b*(t) stored in `model.cf_gain_table`,
+        projects onto the feasible non-expansive interval [1 - eta_t * rho, 1], and backfills the internal
+        FFT mask m_b(t) = 1 - (1 - h_b*(t)) / (eta_t * rho). Falls back to analytical Gaussian during warmup.
+        """
+        raw_model = model.module if hasattr(model, "module") else model
+        table_ready = getattr(raw_model, "cf_table_ready", None)
+        gain_table = getattr(raw_model, "cf_gain_table", None)
+        anchor_ts = getattr(raw_model, "cf_anchor_ts", None)
+        if table_ready is None or gain_table is None or anchor_ts is None or int(table_ready.item()) == 0:
+            return self._spectral_lowpass_project(
+                x, normal_t, cutoff_low=cutoff_low, cutoff_high=cutoff_high, t_max=t_max
+            )
+
+        b, _c, h, w = x.shape
+        device = x.device
+        n_bnd = int(gain_table.shape[1])
+        n_rad = n_bnd - 1
+
+        # Interpolate raw closed-form target gain h_b^raw(t) across anchor timesteps for each sample in batch
+        t_f = normal_t.float().to(device=device)
+        anc = anchor_ts.float().to(device=device)
+        tbl = gain_table.float().to(device=device)
+        if anc.numel() == 1:
+            h_raw = tbl[0:1].expand(b, n_bnd)
+        else:
+            t_clamped = t_f.clamp(min=float(anc[0].item()), max=float(anc[-1].item()))
+            idx_hi = torch.searchsorted(anc, t_clamped, right=False).clamp(min=1, max=anc.numel() - 1)
+            idx_lo = idx_hi - 1
+            t_lo = anc[idx_lo]
+            t_hi = anc[idx_hi]
+            alpha = ((t_clamped - t_lo) / torch.clamp(t_hi - t_lo, min=1e-6)).unsqueeze(1)
+            h_raw = (1.0 - alpha) * tbl[idx_lo] + alpha * tbl[idx_hi]
+
+        # Compute exact effective step eta_eff = eta_t * rho for each sample in batch
+        one_minus_ab = 1.0 - extract(self.alphas_cumprod, normal_t, (b, 1), device)
+        res_scale = self._get_arg_float(args, "single_path_residual_scale", 1.0) if args is not None else 1.0
+        cond_w = self._get_arg_float(args, "condition_w", 1.0) if args is not None else 1.0
+        cond_sc = self._get_arg_float(args, "single_path_condition_w_scale", 1.0) if args is not None else 1.0
+        g_scale = self._build_guidance_scale(normal_t, args, x, base_scale=cond_w * cond_sc) if args is not None else 1.0
+        if isinstance(g_scale, torch.Tensor):
+            g_scale_2d = g_scale.view(b, 1).float()
+        else:
+            g_scale_2d = float(g_scale)
+        eta_eff = (one_minus_ab * float(res_scale) * g_scale_2d * max(1e-6, float(proxy_mix))).clamp(min=1e-6, max=1.0)
+
+        h_min_cfg = self._get_arg_float(args, "cf_ngd_h_min", 0.0) if args is not None else 0.0
+        lower_bound = torch.clamp(1.0 - eta_eff, min=float(h_min_cfg), max=1.0)
+        h_star = torch.max(torch.min(h_raw, torch.ones_like(h_raw)), lower_bound)
+        h_star[:, 0] = 1.0
+
+        # Exact backfill: m_b = 1 - (1 - h_b*) / eta_eff in [0, 1]
+        m_band = (1.0 - (1.0 - h_star) / eta_eff).clamp(0.0, 1.0)
+
+        fy = torch.fft.fftfreq(h, device=device, dtype=torch.float32).view(h, 1).expand(h, w // 2 + 1)
+        fx = torch.fft.rfftfreq(w, device=device, dtype=torch.float32).view(1, w // 2 + 1).expand(h, w // 2 + 1)
+        r = torch.sqrt(fx * fx + fy * fy)
+        r_max = (0.5 ** 0.5) + 1e-8
+        rad_idx = torch.clamp((r / r_max * n_rad).long() + 1, min=1, max=n_rad)
+        rad_idx[0, 0] = 0
+
+        spectral_mask = m_band[:, rad_idx.reshape(-1)].view(b, 1, h, w // 2 + 1)
+        x_freq = torch.fft.rfft2(x.float(), dim=(-2, -1))
+        x_low = torch.fft.irfft2(x_freq * spectral_mask, s=(h, w), dim=(-2, -1))
+        return x_low.to(dtype=x.dtype)
+
     def _build_single_path_proxy_variant(
             self,
             model,
@@ -576,6 +654,7 @@ class GaussianDiffusionModel:
             freq_cutoff_low=0.22,
             freq_cutoff_high=0.08,
             freq_t_max=300.0,
+            args=None,
     ):
         """
         Build a proxy for the missing noisier branch in single-path mode.
@@ -583,6 +662,7 @@ class GaussianDiffusionModel:
         Modes:
         - self (legacy): reproject from normal branch only.
         - freq_lowpass / fd_ngd: parameter-free Fourier low-pass manifold projection (FD-NGD).
+        - cf_ngd: paired same-noise closed-form spectral band gain (CF-NGD).
         - pseudo_noisier: create a pseudo high-t state and project it back.
         - dual_head: single-pass auxiliary structure head predicts anomaly-repaired x_0.
         """
@@ -597,7 +677,26 @@ class GaussianDiffusionModel:
         proxy_state_t = pred_x_t_self
         pred_x_0_proxy = pred_x_0_normal
 
-        if mode in {"freq_lowpass", "fd_ngd", "fd-ngd", "spectral"}:
+        if mode in {"cf_ngd", "cf-ngd", "closed_form_spectral"}:
+            proxy_mix = float(max(0.0, min(1.0, proxy_mix)))
+            base_x0 = pred_x_0_normal.detach() if detach_high else pred_x_0_normal
+            pred_x_0_low = self._closed_form_spectral_project(
+                model,
+                base_x0,
+                normal_t,
+                args=args,
+                proxy_mix=proxy_mix,
+                cutoff_low=freq_cutoff_low,
+                cutoff_high=freq_cutoff_high,
+                t_max=freq_t_max,
+            ).clamp(-1, 1)
+            pred_x_t_low = self.sample_q(pred_x_0_low, normal_t, estimate_noise_normal)
+
+            pred_x_t_proxy = (1.0 - proxy_mix) * pred_x_t_self + proxy_mix * pred_x_t_low
+            proxy_state_t = pred_x_t_low
+            pred_x_0_proxy = pred_x_0_low
+
+        elif mode in {"freq_lowpass", "fd_ngd", "fd-ngd", "spectral"}:
             proxy_mix = float(max(0.0, min(1.0, proxy_mix)))
             base_x0 = pred_x_0_normal.detach() if detach_high else pred_x_0_normal
             pred_x_0_low = self._spectral_lowpass_project(
@@ -669,7 +768,7 @@ class GaussianDiffusionModel:
             default_dh_mix = 1.0 if proxy_mix <= 0.0 else proxy_mix
             proxy_mix = self._get_arg_float(args, "single_path_dual_head_mix", default_dh_mix)
             detach_high = self._get_arg_bool(args, "single_path_dual_head_detach_normal", False)
-        elif mode in {"freq_lowpass", "fd_ngd", "fd-ngd", "spectral"}:
+        elif mode in {"freq_lowpass", "fd_ngd", "fd-ngd", "spectral", "cf_ngd", "cf-ngd", "closed_form_spectral"}:
             default_fd_mix = 1.0 if proxy_mix <= 0.0 else proxy_mix
             proxy_mix = self._get_arg_float(args, "fd_ngd_mix", default_fd_mix)
             detach_high = self._get_arg_bool(args, "fd_ngd_detach_low", False)
@@ -689,6 +788,7 @@ class GaussianDiffusionModel:
             freq_cutoff_low=freq_cutoff_low,
             freq_cutoff_high=freq_cutoff_high,
             freq_t_max=freq_t_max,
+            args=args,
         )
 
     def _apply_consistency_guidance_weight(

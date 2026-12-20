@@ -334,6 +334,11 @@ def build_seg_input(image, pred_x0, args):
 def build_unet_model(args, device, unet_impl):
     in_channels = args["channels"]
     proxy_mode = str(args.get("single_path_proxy_mode", "self")).strip().lower()
+    cf_ngd_enable = get_arg_bool(args, "diffusion_single_path", False) and (
+        proxy_mode in {"cf_ngd", "cf-ngd", "closed_form_spectral"}
+    )
+    cf_num_anchors = get_arg_int(args, "cf_ngd_num_anchors", 4)
+    cf_num_bands = get_arg_int(args, "cf_ngd_num_bands", 65)
     dual_head_enable = get_arg_bool(args, "single_path_dual_head_enable", False) or (
         get_arg_bool(args, "diffusion_single_path", False)
         and proxy_mode in {"dual_head", "dual-head", "dualhead"}
@@ -365,6 +370,9 @@ def build_unet_model(args, device, unet_impl):
             cgsc_max_suppress=cgsc_max_suppress,
             fast_256_enable=fast_256_enable,
             fast_256_kernel=fast_256_kernel,
+            cf_ngd_enable=cf_ngd_enable,
+            cf_num_anchors=cf_num_anchors,
+            cf_num_bands=cf_num_bands,
         ).to(device)
 
     if unet_impl == "mamba":
@@ -403,6 +411,9 @@ def build_unet_model(args, device, unet_impl):
             cgsc_max_suppress=cgsc_max_suppress,
             fast_256_enable=fast_256_enable,
             fast_256_kernel=fast_256_kernel,
+            cf_ngd_enable=cf_ngd_enable,
+            cf_num_anchors=cf_num_anchors,
+            cf_num_bands=cf_num_bands,
         ).to(device)
 
     if unet_impl == "mamba_compromise":
@@ -755,10 +766,14 @@ def main():
         unet_model = build_unet_model(args, device, unet_impl)
         ldb_enable = get_arg_bool(args, "ldb_enable", False)
         dpr_enable = get_arg_bool(args, "dpr_enable", False)
+        dpr_jump_enable = get_arg_bool(args, "dpr_jump_enable", True)
+        dpr_norm_diff_enable = get_arg_bool(args, "dpr_norm_diff_enable", False)
+        dpr_calib_enable = get_arg_bool(args, "dpr_calib_enable", False)
         seg_decoupled_head_enable = get_arg_bool(args, "seg_decoupled_head_enable", False)
         seg_multiscale_out_enable = get_arg_bool(
             args, "seg_multiscale_out_enable", seg_decoupled_head_enable
         )
+        seg_multiscale_use_router = get_arg_bool(args, "seg_multiscale_use_router", True)
         seg_model = SegmentationSubNetwork(
             in_channels=get_seg_in_channels(args),
             out_channels=1,
@@ -783,10 +798,16 @@ def main():
             ldb_dec_channels=getattr(unet_model, "bridge_dec_channels", None),
             ldb_proj_channels=get_arg_int(args, "ldb_proj_channels", 128),
             multiscale_out_enable=seg_multiscale_out_enable,
+            multiscale_use_router=seg_multiscale_use_router,
+            multiscale_router_mode=str(args.get("seg_multiscale_router_mode", "global")),
             decoupled_img_head_enable=seg_decoupled_head_enable,
             dpr_enable=dpr_enable,
+            dpr_jump_enable=dpr_jump_enable,
             dpr_mid_channels=get_arg_int(args, "dpr_mid_channels", 96),
             dpr_weights_path=str(args.get("dpr_weights_path", "")),
+            dpr_norm_diff_enable=dpr_norm_diff_enable,
+            dpr_calib_enable=dpr_calib_enable,
+            dpr_calib_mode=str(args.get("dpr_calib_mode", "zscore")),
         ).to(device)
 
         unet_model.load_state_dict(checkpoint["unet_model_state_dict"])
